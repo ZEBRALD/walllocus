@@ -2409,7 +2409,8 @@ final class CircleGlassButton: NSButton {
 
     private func setColumnCount(_ n: Int) {
         Settings.gridColumnCount = n
-        relayoutGridColumns()
+        // animated: 带交叉淡入过渡（照片 App 那种「旧网格平滑变成新网格」）
+        relayoutGridColumns(animated: true)
         // relayoutGridColumns 里若 rows 没变，setGrid 会被跳过，
         // 此时卡片尺寸变了但网格布局没重建，需要显式重排一次。
         thumbnailGrid.reloadFilteredStyle()
@@ -3283,8 +3284,16 @@ final class CircleGlassButton: NSButton {
     /// 这样每张缩略图高度一致，扫视时不会参差。
     /// 同步顶栏渐变 mask 的尺寸（CAGradientLayer 不会自动跟随）
 
-    private func relayoutGridColumns() {
+    private func relayoutGridColumns(animated: Bool = false) {
         guard window != nil else { return }
+
+        // 缩放过渡用的快照与锚点，必须在 setGrid 之前抓 ——
+        // setGrid 会走 refreshPage → reloadData，执行后画面已是新的，
+        // 之后再截图只会截到新布局（过渡会完全消失，这是之前几轮的真正原因）。
+        let anchor = animated ? thumbnailGrid.captureAnchor() : nil
+        // 旧卡片宽必须在重排前记下：applyCardSize 会把 ThumbnailItem.cardSize
+        // 改成新值，之后再读就得不到缩放比例（恒为 1，动画等于没做）。
+        let oldCardW = thumbnailGrid.currentCardWidth
 
         // 列数由用户在顶栏控制，档位 3/5/7/9（与照片 App 一致）
         let cols = Settings.gridColumnCount
@@ -3303,7 +3312,10 @@ final class CircleGlassButton: NSButton {
 
         // 卡片宽 = 网格实际可用宽度均分。缩放只改缩略图大小，列数恒为 5。
         thumbnailGrid.applyCardSize(availableWidth: thumbnailGrid.availableGridWidth,
-                                    columns: cols)
+                                    columns: cols,
+                                    anchor: anchor,
+                                    oldCardWidth: oldCardW)
+        if let anchor { thumbnailGrid.restoreAnchor(anchor) }
     }
 
     @objc private func searchChanged() {

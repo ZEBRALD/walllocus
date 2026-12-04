@@ -561,6 +561,34 @@ final class ThumbnailGrid: NSView {
     private let pageLabel = NSTextField(labelWithString: "")
     private var suppressCallback = false
 
+    /// 当前卡片宽度（供外部在重排前记录旧尺寸）
+    var currentCardWidth: CGFloat { ThumbnailItem.cardSize.width }
+
+
+    /// 缩放时钉住视野里的参考点（照片 App 的做法）。
+    func captureAnchor(firstCorner: Bool = true) -> (path: String, offset: NSPoint)? {
+        let all = collection.visibleItems()
+            .compactMap { $0 as? ThumbnailItem }
+            .sorted { $0.view.frame.minY == $1.view.frame.minY
+                ? $0.view.frame.minX < $1.view.frame.minX
+                : $0.view.frame.minY < $1.view.frame.minY }
+        guard let target = firstCorner ? all.first : all.last,
+              let path = target.representedPath else { return nil }
+        let inDoc = target.view.frame.origin
+        let visible = scroll.contentView.bounds.origin
+        return (path, NSPoint(x: inDoc.x - visible.x, y: inDoc.y - visible.y))
+    }
+
+    func restoreAnchor(_ anchor: (path: String, offset: NSPoint)) {
+        guard let item = collection.visibleItems()
+            .compactMap({ $0 as? ThumbnailItem })
+            .first(where: { $0.representedPath == anchor.path }) else { return }
+        let inDoc = item.view.frame.origin
+        scroll.contentView.scroll(to: NSPoint(x: inDoc.x - anchor.offset.x,
+                                              y: inDoc.y - anchor.offset.y))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         setup()
@@ -728,7 +756,10 @@ final class ThumbnailGrid: NSView {
         return w > 0 ? w : bounds.width
     }
 
-    func applyCardSize(availableWidth: CGFloat, columns: Int) {
+    func applyCardSize(availableWidth: CGFloat,
+                       columns: Int,
+                       anchor: (path: String, offset: NSPoint)? = nil,
+                       oldCardWidth: CGFloat = 0) {
         guard columns > 0, availableWidth > 0 else { return }
         // 必须与 setGrid 里的 minimumInteritemSpacing / sectionInset 保持一致，
         // 否则算出来的卡片偏宽，一行塞不下第 5 个，实测只显示 4 列。
@@ -804,6 +835,48 @@ final class ThumbnailGrid: NSView {
             item.refreshCardSize()
         }
         collection.layoutSubtreeIfNeeded()
+
+        // 缩放过渡：**视野缩放**（与照片 App 一致）。
+        //
+        // 观感是相机推拉：整个视野从旧比例过渡到新比例，左上角固定不动 ——
+        // 缩小视图时新内容从左上长出来，放大视图时内容向右下收拢。
+        //
+        // 变换必须加在 **scroll（视口）** 的图层上，不能加在 collection 上：
+        // collection 是滚动文档视图，bounds 是整篇文档高度（可能上万点），
+        // 以它为中心缩放会把内容甩出可视区 —— 这正是前几轮失败的原因。
+        // scroll 的 bounds 就是视口尺寸，缩放它才是「视野缩放」。
+        guard let anchor else { return }
+        let fromScale = oldCardWidth > 0 ? oldCardWidth / max(newSize.width, 1) : 1
+        guard abs(fromScale - 1.0) > 0.005 else { return }
+        scroll.wantsLayer = true
+        guard let layer = scroll.layer else { return }
+        layer.masksToBounds = true
+
+        // 先滚回锚点，让参考卡片回到原视口位置
+        if let item = collection.visibleItems()
+            .compactMap({ $0 as? ThumbnailItem })
+            .first(where: { $0.representedPath == anchor.path }) {
+            let inDoc = item.view.frame.origin
+            scroll.contentView.scroll(to: NSPoint(x: inDoc.x - anchor.offset.x,
+                                                  y: inDoc.y - anchor.offset.y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+
+        // 以默认锚点（中心）缩放 s 时，左上角会位移 (1-s)(-W/2, +H/2)，
+        // 补偿这段平移即可让左上角固定不动。
+        let vw = layer.bounds.width, vh = layer.bounds.height
+        guard vw > 1, vh > 1 else { return }
+        let tx = (1 - fromScale) * (-vw / 2)
+        let ty = (1 - fromScale) * (vh / 2)
+        let from = CATransform3DConcat(CATransform3DMakeTranslation(tx, ty, 0),
+                                       CATransform3DMakeScale(fromScale, fromScale, 1))
+
+        let anim = CABasicAnimation(keyPath: "transform")
+        anim.fromValue = NSValue(caTransform3D: from)
+        anim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        anim.duration = Settings.paneAnimationDuration
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer.add(anim, forKey: "viewportZoom")
     }
 
     func setGrid(columns: Int, rows: Int) {

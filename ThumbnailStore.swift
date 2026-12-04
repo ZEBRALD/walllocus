@@ -33,9 +33,17 @@ final class ThumbnailStore {
     static func updateDecodeSize(cardWidth: CGFloat, scale: CGFloat) {
         let needed = cardWidth * scale
         let snapped = max(160, ceil(needed / 80) * 80)
-        if abs(snapped - maxPixel) > 0.5 {
+        // 只有「需要更大的解码尺寸」时才清缓存（旧图会糊）。
+        // 变小时**不要清** —— 小图放大一点仍然可用，
+        // 而每次清空会让缩放动画期间所有缩略图重新解码，
+        // 表现为动画卡顿 + 图片一张张闪回来（实测）。
+        if snapped > maxPixel + 0.5 {
             maxPixel = snapped
-            shared.clear()      // 旧尺寸的缓存作废
+            shared.clear()
+        } else if snapped < maxPixel - 0.5 {
+            // 变小时只更新目标尺寸，缓存保留：新解码会用更小的尺寸，
+            // 已有的图继续显示，不再触发整批重建。
+            maxPixel = snapped
         }
     }
 
