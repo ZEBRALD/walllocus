@@ -135,6 +135,23 @@ final class ThumbnailStore {
 
     // MARK: - 图片
 
+    /// 按指定的像素上限解码一张图片缩略图（不走共享缓存、不污染网格卡片的缓存）。
+    ///
+    /// 显示器卡片的缩略图比网格卡片大（300pt × Retina ≈ 600~900px），
+    /// 用共享的 320px 缓存会明显糊。这里单独解码，代价是一次性开销，
+    /// 由调用方自己缓存结果。
+    static func largeImage(for path: String, maxPixel: CGFloat) -> CGImage? {
+        let url = URL(fileURLWithPath: path) as CFURL
+        guard let src = CGImageSourceCreateWithURL(url, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(160, maxPixel)
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+    }
+
     private static func makeImageThumbnail(path: String) -> CGImage? {
         let url = URL(fileURLWithPath: path) as CFURL
         guard let src = CGImageSourceCreateWithURL(url, nil) else { return nil }

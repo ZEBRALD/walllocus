@@ -721,6 +721,13 @@ enum Settings {
     }
 
     /// 右栏宽度
+    /// 显示器卡片的排列顺序（存显示器 UUID 数组）。
+    /// 用户可拖拽成与实际桌面一致的相对位置，卡片按这个顺序展示。
+    static var displayOrder: [String] {
+        get { d.stringArray(forKey: "displayOrder") ?? [] }
+        set { d.set(newValue, forKey: "displayOrder") }
+    }
+
     /// 左栏是否收起（持久化，与右栏一致的做法）
     static var sidebarCollapsed: Bool {
         get { UserDefaults.standard.bool(forKey: "sidebarCollapsed") }
@@ -1399,6 +1406,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
     /// 壁纸文件详情（只读）：分辨率 / 大小 / 分类 / 位置
     private let fileInfoLabel = NSTextField(labelWithString: "")
     private var libraryEmptyLabel: NSView?
+    /// 显示器卡片容器（选中「显示器」组时显示，与图库网格互斥）
+    private var displayCardsView: NSView?
+    /// 当前中栏是否处于「显示器卡片」模式
+    private var showingDisplayCards = false
+    /// 显示器卡片的横排容器（刷新时重建内容）
+    private weak var displayCardsStack: NSStackView?
+    /// 显示器卡片缩略图的本地缓存：路径 → (图, 已解码的像素尺寸)。
+    /// 单独缓存是因为它的目标分辨率远高于网格卡片，不能共用缩略图池。
+    private var displayThumbCache: [String: (image: NSImage, px: CGFloat)] = [:]
     /// 空状态卡片里的标题与说明，按场景（空库 / 搜索无结果 / 分类为空）切换文案
     private weak var emptyTitleLabel: NSTextField?
     private weak var emptyStepsLabel: NSTextField?
@@ -2504,6 +2520,268 @@ final class CircleGlassButton: NSButton {
             fill ? "square.grid.3x3.fill" : "square.grid.2x2")
     }
 
+    // MARK: 显示器卡片（中栏）
+
+    /// 中栏的显示器卡片区。
+    ///
+    /// 左栏只留「名称 + 状态点」做快速切换，分辨率、当前壁纸这些
+    /// 详细信息全放这里 —— 左栏因此能彻底去掉底部信息框，回归纯导航。
+    private func makeDisplayCardsView() -> NSView {
+        let host = NSView()
+        host.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.alignment = .top
+        stack.spacing = 16
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(stack)
+
+        // 直接钉在容器左上，不套滚动视图 ——
+        // 用 NSClipView 当文档视图时高度约束不容易撑开，
+        // 实测卡片会被压到窗口底部。显示器通常只有 1~3 块，
+        // 横向排列不需要滚动。
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: host.topAnchor, constant: 4),
+            stack.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: host.trailingAnchor, constant: -20),
+        ])
+
+        displayCardsStack = stack
+        return host
+    }
+
+    /// 按用户自定义顺序返回屏幕列表。
+    ///
+    /// 顺序存在 `Settings.displayOrder`（屏幕 UUID 数组）里，
+    /// 用户可以在显示器卡片区拖拽调整，使其与实际桌面的物理排列一致。
+    /// 没排过的屏幕（新插上来的）按系统顺序追加在后面。
+    /// 判断某块屏是否为主屏。
+    ///
+    /// NSScreen 每次调用 NSScreen.screens 都可能返回新的包装实例，
+    /// 用 == 比较对象不可靠 —— 表现为「主屏标记跑到别的卡片上」。
+    /// 这里比较 deviceDescription 里的屏幕编号，那是稳定的。
+    private func isMainScreen(_ s: NSScreen) -> Bool {
+        func number(_ scr: NSScreen) -> NSNumber? {
+            scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        }
+        guard let a = number(s), let b = NSScreen.main.flatMap(number) else {
+            return s == NSScreen.main
+        }
+        return a == b
+    }
+
+    private func orderedScreens() -> [NSScreen] {
+        let saved = Settings.displayOrder
+        guard !saved.isEmpty else { return screens }
+        var remaining = screens
+        var result: [NSScreen] = []
+        for id in saved {
+            if let idx = remaining.firstIndex(where: { screenID($0) == id }) {
+                result.append(remaining.remove(at: idx))
+            }
+        }
+        return result + remaining
+    }
+
+    /// 把拖拽后的顺序写回设置。
+    private func persistScreenOrder(_ ordered: [NSScreen]) {
+        Settings.displayOrder = ordered.map { screenID($0) }
+    }
+
+    /// 重建显示器卡片内容（屏幕数量、当前壁纸、状态都可能变）
+    private func reloadDisplayCards() {
+        guard let stack = displayCardsStack else { return }
+        for v in stack.arrangedSubviews {
+            stack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        let st = displayStatusMap()
+        // 按用户拖出来的顺序排列；未排过的屏（新插的）追加到末尾。
+        // 这样卡片顺序能反映实际桌面的相对位置。
+        let ordered = orderedScreens()
+        for s in ordered {
+            let id = screenID(s)
+            let card = DisplayCardView()
+            card.translatesAutoresizingMaskIntoConstraints = false
+            card.widthAnchor.constraint(equalToConstant: 300).isActive = true
+
+            // 先取缓存（命中就同步显示），未命中异步解码后回填。
+            // 之前只查缓存、不触发解码，第一次进这个视图永远是「未设置壁纸」，
+            // 与左栏的绿点自相矛盾 —— 那是状态点读的是 assignment，不是缩略图。
+            // 卡片缩略图比网格卡片大得多（约 300pt × Retina），
+            // 用共享的 320px 缓存会糊。这里按需要单独解码并本地缓存。
+            let assignedPath = state.assignment[id]
+            let res = "\(Int(s.frame.width))×\(Int(s.frame.height))"
+            var thumbImage: NSImage?
+            if let path = assignedPath {
+                let px = max(s.frame.width, s.frame.height) * 1.2
+                if let cached = displayThumbCache[path], cached.px >= px - 1 {
+                    thumbImage = cached.image
+                } else if let cg = ThumbnailStore.largeImage(for: path, maxPixel: px * 2) {
+                    let img = NSImage(cgImage: cg,
+                                      size: NSSize(width: cg.width, height: cg.height))
+                    displayThumbCache[path] = (img, px)
+                    thumbImage = img
+                }
+            }
+
+            // 该屏的构图（状态里按「屏 × 素材」存，这里取该屏当前那张图的）
+            let adj = assignedPath.flatMap { state.adjustments[id]?[$0] } ?? .default
+            let screenSize = CGSize(width: s.frame.width, height: s.frame.height)
+
+            card.configure(identifier: id,
+                           name: s.localizedName,
+                           screenSize: screenSize,
+                           isMain: isMainScreen(s),
+                           status: st.perDisplay[id] ?? .empty,
+                           wallpaper: thumbImage,
+                           adjustment: adj,
+                           selected: targetDisplayID == id)
+
+            // 拖拽换位 + 点击选中（拖拽手势会在移动超过阈值后接管，
+            // 单纯点击仍走 onClick）
+            stack.addArrangedSubview(card)
+            attachDrag(to: card, in: stack)
+        }
+    }
+
+
+    // MARK: 显示器卡片拖拽排序
+
+    /// 拖拽开始：记住被拖的卡片与其初始位置
+    private var draggingCard: DisplayCardView?
+    private var draggingStartX: CGFloat = 0
+    /// 拖拽中的卡片快照（跟随光标的那一份）
+    private var draggingGhost: NSView?
+
+    /// 给卡片装上拖拽手势（左右拖动即可换位，松手后写回顺序）
+    private func attachDrag(to card: DisplayCardView, in stack: NSStackView) {
+        let pan = NSPanGestureRecognizer(target: self, action: #selector(handleCardPan(_:)))
+        card.addGestureRecognizer(pan)
+        card.onClick = { [weak self, weak card] in
+            guard let self, let card else { return }
+            // 直接读卡片自带的 id，不要按「它在 stack 里的下标」去查屏幕数组 ——
+            // 拖拽换过位之后那个下标指向的是另一块屏，
+            // 表现为「点了 A 卡结果是 B 屏被选中 / 主屏标记跑到别的卡上」。
+            self.sidebarSelectionChanged(.display(card.screenIdentifier))
+            self.sidebar.select(.display(card.screenIdentifier))
+        }
+    }
+
+    @objc private func handleCardPan(_ g: NSPanGestureRecognizer) {
+        guard let card = g.view as? DisplayCardView,
+              let stack = displayCardsStack else { return }
+        let p = g.location(in: stack)
+
+        switch g.state {
+        case .began:
+            draggingCard = card
+            stack.wantsLayer = true
+            // 拖起来的那张卡片：抬高层级 + 加投影 + 轻微放大，
+            // 让它明确「被拎起来了」，其余卡片留在原位不跟手。
+            card.wantsLayer = true
+            card.layer?.zPosition = 100
+            card.layer?.shadowColor = NSColor.black.cgColor
+            card.layer?.shadowOpacity = 0.45
+            card.layer?.shadowRadius = 14
+            card.layer?.shadowOffset = CGSize(width: 0, height: -6)
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.12
+                ctx.allowsImplicitAnimation = true
+                card.layer?.transform = CATransform3DMakeScale(1.04, 1.04, 1)
+                card.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+            }, completionHandler: nil)
+
+            // 原卡片先半透明（作为「占位」），真正跟手的是下面这张浮层快照。
+            // 只靠 NSStackView 换位的话，卡片是「瞬移」到目标位置的，
+            // 手指与卡片之间没有任何连接感 —— 这就是「拖了没反馈」的根因。
+            card.alphaValue = 0.35
+            if let snap = card.snapshotImage() {
+                let ghost = NSImageView()
+                ghost.image = snap
+                ghost.wantsLayer = true
+                // 圆角必须显式给 —— 快照是矩形位图，不裁的话浮层是个方角方块，
+                // 与卡片本身的 10pt 圆角对不上（拖起来像贴了张纸）。
+                ghost.layer?.cornerRadius = 10
+                ghost.layer?.masksToBounds = true
+                ghost.alphaValue = 0.95
+                ghost.layer?.shadowColor = NSColor.black.cgColor
+                ghost.layer?.shadowOpacity = 0.5
+                ghost.layer?.shadowRadius = 16
+                ghost.layer?.shadowOffset = CGSize(width: 0, height: -8)
+                ghost.frame = card.frame
+                stack.addSubview(ghost)
+                draggingGhost = ghost
+                draggingStartX = card.frame.minX - p.x
+            }
+
+        case .changed:
+            // 浮层跟随光标
+            if let ghost = draggingGhost {
+                ghost.frame.origin.x = p.x + draggingStartX
+            }
+            // 找到光标落在哪张卡片的范围内，把被拖的卡片插到那个位置。
+            // 这里换位本身不加动画：加的话每次跨过一张卡都要等 0.16s，
+            // 连续拖动时会明显滞后。直接换位、由手随光标移动来提供反馈。
+            guard let target = stack.arrangedSubviews
+                .compactMap({ $0 as? DisplayCardView })
+                .first(where: { $0 !== card && $0.frame.contains(p) }) else { return }
+            guard let from = stack.arrangedSubviews.firstIndex(of: card),
+                  let to = stack.arrangedSubviews.firstIndex(of: target) else { return }
+            if from != to {
+                stack.removeArrangedSubview(card)
+                stack.insertArrangedSubview(card, at: to)
+            }
+
+        case .ended, .cancelled:
+            draggingCard = nil
+            draggingGhost?.removeFromSuperview()
+            draggingGhost = nil
+            card.alphaValue = 1
+            // 恢复抬起的视觉
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.14
+                ctx.allowsImplicitAnimation = true
+                card.layer?.transform = CATransform3DIdentity
+                card.layer?.shadowOpacity = 0
+                card.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+            }, completionHandler: { [weak card] in
+                card?.layer?.zPosition = 0
+            })
+
+            // 把最终顺序写回设置。
+            //
+            // 每张卡片自带 screenIdentifier —— 不能按「卡片当前位置的下标」
+            // 去查旧数组，那个下标在拖拽过程中已经变过，映射会错位。
+            let ids = stack.arrangedSubviews
+                .compactMap { ($0 as? DisplayCardView)?.screenIdentifier }
+            if ids.count == screens.count { Settings.displayOrder = ids }
+
+        default:
+            break
+        }
+    }
+
+    /// 切换中栏在「图库网格」与「显示器卡片」之间显示哪个。
+    private func setDisplayCardsVisible(_ visible: Bool) {
+        // 标题必须每次刷新（屏幕数量会变），所以不在这里提前 return。
+        if showingDisplayCards != visible {
+            showingDisplayCards = visible
+            displayCardsView?.isHidden = !visible
+            thumbnailGrid.isHidden = visible
+            if !visible { reloadLibrary() }
+        }
+        guard visible else { return }
+        reloadDisplayCards()
+        // 标题要写到顶栏那两份 label —— 那才是可见的标题，
+        // libraryHeaderTitle 是已废弃的中栏旧标题（写了看不到）。
+        topTitle?.stringValue = L10n.t("nav.displays")
+        topSubtitle?.stringValue = L10n.t("header.count", screens.count)
+        libraryHeaderTitle?.stringValue = L10n.t("nav.displays")
+        libraryHeaderSubtitle?.stringValue = L10n.t("header.count", screens.count)
+    }
+
     // MARK: 中栏（图库）
 
     private func buildLibraryPane() -> NSView {
@@ -2583,7 +2861,14 @@ final class CircleGlassButton: NSButton {
         // 放进中栏后，它下面的网格就是可见的采样源。
         // 顶栏渐变模糊已提到容器层（见 buildWindow），
         // 这样它才能横跨三栏、同时模糊左栏滚动内容与中栏网格。
-        for v in [toolbar, thumbnailGrid, emptyCard, banner] { pane.addSubview(v) }
+        // 显示器卡片区：与网格互斥显示。
+        // 左栏点「显示器」组时，中栏展示各显示器卡片（名称/分辨率/当前壁纸），
+        // 左栏底部的信息框因此可以彻底删掉，左栏回归纯导航。
+        let displayCards = makeDisplayCardsView()
+        displayCards.isHidden = true
+        displayCardsView = displayCards
+
+        for v in [toolbar, thumbnailGrid, emptyCard, banner, displayCards] { pane.addSubview(v) }
 
         NSLayoutConstraint.activate([
             banner.topAnchor.constraint(equalTo: pane.topAnchor, constant: 12),
@@ -2606,6 +2891,12 @@ final class CircleGlassButton: NSButton {
             emptyCard.centerXAnchor.constraint(equalTo: pane.centerXAnchor),
             emptyCard.centerYAnchor.constraint(equalTo: pane.centerYAnchor),
             emptyCard.widthAnchor.constraint(lessThanOrEqualToConstant: 340),
+
+            // 卡片区铺满中栏，自身负责滚动
+            displayCards.topAnchor.constraint(equalTo: pane.topAnchor, constant: 60),
+            displayCards.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
+            displayCards.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
+            displayCards.bottomAnchor.constraint(equalTo: pane.bottomAnchor),
         ])
         // 顶部内边距：避让顶部的渐变模糊层（图库本身可以滚到它下面）
         // 比顶栏高度多留 28：图片滚到顶栏下方时，
@@ -3131,12 +3422,31 @@ final class CircleGlassButton: NSButton {
         case .allDisplays:
             displaySelection = .allDisplays
             targetDisplayID = ""
+            // 中栏切成显示器卡片：这里是「显示器」组的入口，
+            // 左栏只做导航，详细信息由卡片承载。
+            //
+            // 顺序：先刷新库（它内部会调 updateLibraryHeader 写素材数），
+            // 再切到卡片视图写「显示器 / N」。
+            // 反过来的话标题会被刷库那一步覆盖回素材数（实测）。
+            // 全部显示器：右栏指向主屏当前壁纸（没有主屏就用第一块）
+            if let anchor = screens.first(where: { $0 == NSScreen.main }) ?? screens.first,
+               let path = state.assignment[screenID(anchor)] {
+                StateStore.shared.update { st in st.lastSelectedItem = path }
+            }
             refreshLibraryIfNeeded()
+            setDisplayCardsVisible(true)
             refreshControls()
         case .display(let id):
             displaySelection = .display(id)
             targetDisplayID = id
+            // 右栏要显示「这块屏当前用的那张壁纸」。
+            // 之前只改 targetDisplayID，右栏仍读 lastSelectedItem（全局上次点过的素材），
+            // 于是点任何一块屏看到的都是同一张图 —— 与屏无关。
+            if let path = state.assignment[id] {
+                StateStore.shared.update { st in st.lastSelectedItem = path }
+            }
             refreshLibraryIfNeeded()
+            setDisplayCardsVisible(true)
             refreshControls()
         case .preset(let id):
             presetSelection = .preset(id)
@@ -3144,6 +3454,8 @@ final class CircleGlassButton: NSButton {
         case .library(let cat):
             librarySelection = .library(cat)
             libraryFilter = cat
+            // 回到图库：隐藏卡片、恢复网格
+            setDisplayCardsVisible(false)
             // 切分类时先检查磁盘有没有变化（比如刚在访达里增删过文件）
             refreshLibraryIfNeeded()
             reloadLibrary()
@@ -4076,6 +4388,9 @@ final class CircleGlassButton: NSButton {
     /// 标题：当前分类名 + 素材数。
     /// 现在显示在左侧栏面板顶部（红绿灯下方），不再占顶栏。
     private func updateHeaderTitle() {
+        // 中栏处于显示器卡片模式时，标题是「显示器 / N」，
+        // 不能被这里覆盖回分类名与素材数（refreshControls 每次都会走到这里）。
+        if showingDisplayCards { return }
         let catName: String
         if let cat = libraryFilter {
             catName = cat
@@ -5623,6 +5938,9 @@ final class CircleGlassButton: NSButton {
             }
         }
         WallpaperManager.shared.applyAll()
+        // 构图改了，显示器卡片上的缩略图也要跟着重画 ——
+        // 它是「所见即所得」的，不刷新就会和真实桌面不一致。
+        if showingDisplayCards { reloadDisplayCards() }
         refreshControls()
     }
 
