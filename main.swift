@@ -430,6 +430,36 @@ struct WallpaperPreset: Codable, Identifiable, Equatable {
     var displayCount: Int { assignment.count }
 }
 
+/// 可移植的配置快照（供导出/导入用）。
+///
+/// 不直接导出 AppState：那里面 `library` 是磁盘索引、`assignment` 是
+/// 显示器 UUID 映射，两者都与本机强绑定 —— 换台机器导入后素材全找不到、
+/// 屏幕也全对不上。这里只带「用户真正配置出来的东西」：预设、
+/// 各类开关、以及可按路径重建的那部分。
+struct PortableConfig: Codable {
+    /// 格式版本，便于以后迁移
+    var version: Int = 1
+    var exportedAt: Date = Date()
+    /// 预设（含构图参数与分组）
+    var presets: [WallpaperPreset] = []
+
+    // ── 用户设置 ──
+    var gridColumnCount: Int = 5
+    var gridSquareFill: Bool = true
+    var showFileNames: Bool = false
+    var sortKey: String = "name"
+    var sortAscending: Bool = true
+    var pauseOnBattery: Bool = false
+    var pauseOnFullscreen: Bool = true
+    var sidebarCollapsed: Bool = false
+    var detailPaneCollapsed: Bool = false
+    var paneSidebarWidth: Double = 200
+    var paneDetailWidth: Double = 300
+    var uiLanguage: String = "auto"
+    var groupOrder: [String] = []
+    var displayOrder: [String] = []
+}
+
 struct AppState: Codable {
     var library: [LibraryItem] = []
     /// 显示器 UUID -> 该屏当前使用的项目路径
@@ -3825,6 +3855,26 @@ final class CircleGlassButton: NSButton {
     @objc private func showSettingsMenu() {
         let menu = NSMenu()
 
+        // ── 配置 ──────────────────────────────────────────
+        let configMenu = NSMenuItem(title: L10n.t("menu.config"), action: nil, keyEquivalent: "")
+        let configSub = NSMenu()
+
+        let exp = NSMenuItem(title: L10n.t("config.export"),
+                             action: #selector(exportConfig),
+                             keyEquivalent: "")
+        exp.target = self
+        configSub.addItem(exp)
+
+        let imp = NSMenuItem(title: L10n.t("config.import"),
+                             action: #selector(importConfig),
+                             keyEquivalent: "")
+        imp.target = self
+        configSub.addItem(imp)
+
+        configMenu.submenu = configSub
+        menu.addItem(configMenu)
+        menu.addItem(.separator())
+
         // ── 播放 ──────────────────────────────────────────
         let playback = NSMenuItem(title: L10n.t("menu.playback"), action: nil, keyEquivalent: "")
         let playbackSub = NSMenu()
@@ -6119,6 +6169,105 @@ final class CircleGlassButton: NSButton {
         // 它是「所见即所得」的，不刷新就会和真实桌面不一致。
         if showingDisplayCards { reloadDisplayCards() }
         refreshControls()
+    }
+
+    // MARK: 配置导出 / 导入
+
+    /// 把当前配置收集成可移植快照。
+    private func currentPortableConfig() -> PortableConfig {
+        PortableConfig(
+            presets: state.presets,
+            gridColumnCount: Settings.gridColumnCount,
+            gridSquareFill: Settings.gridSquareFill,
+            showFileNames: UserDefaults.standard.bool(forKey: "showGridFileNames"),
+            sortKey: Settings.sortKey,
+            sortAscending: Settings.sortAscending,
+            pauseOnBattery: Settings.pauseOnBattery,
+            pauseOnFullscreen: Settings.pauseOnFullscreen,
+            sidebarCollapsed: Settings.sidebarCollapsed,
+            detailPaneCollapsed: detailCollapsed,
+            paneSidebarWidth: Double(sidebarWidth),
+            paneDetailWidth: Double(rightWidth),
+            uiLanguage: UserDefaults.standard.string(forKey: "uiLanguage") ?? "",
+            groupOrder: Settings.groupOrder,
+            displayOrder: Settings.displayOrder
+        )
+    }
+
+    @objc private func exportConfig() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "walllocus-config.json"
+        panel.message = L10n.t("config.exportHint")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            enc.dateEncodingStrategy = .iso8601
+            try enc.encode(currentPortableConfig()).write(to: url)
+            flashStatus(L10n.t("config.exported"))
+        } catch {
+            NSLog("导出失败: %@", error.localizedDescription)
+        }
+    }
+
+    @objc private func importConfig() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.message = L10n.t("config.importHint")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let data: Data
+        let cfg: PortableConfig
+        do {
+            data = try Data(contentsOf: url)
+            let dec = JSONDecoder()
+            dec.dateDecodingStrategy = .iso8601
+            cfg = try dec.decode(PortableConfig.self, from: data)
+        } catch {
+            NSLog("导入失败: %@", error.localizedDescription)
+            return
+        }
+
+        // 导入是覆盖式操作，且会替换用户现有的预设，先确认。
+        let alert = NSAlert()
+        alert.messageText = L10n.t("config.importConfirm")
+        alert.informativeText = L10n.t("config.importCount", cfg.presets.count)
+        alert.addButton(withTitle: L10n.t("common.ok"))
+        alert.addButton(withTitle: L10n.t("common.cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        StateStore.shared.update { st in st.presets = cfg.presets }
+        Settings.gridColumnCount = cfg.gridColumnCount
+        Settings.gridSquareFill = cfg.gridSquareFill
+        UserDefaults.standard.set(cfg.showFileNames, forKey: "showGridFileNames")
+        Settings.sortKey = cfg.sortKey
+        Settings.sortAscending = cfg.sortAscending
+        Settings.pauseOnBattery = cfg.pauseOnBattery
+        Settings.pauseOnFullscreen = cfg.pauseOnFullscreen
+        Settings.sidebarCollapsed = cfg.sidebarCollapsed
+        detailCollapsed = cfg.detailPaneCollapsed
+        Settings.detailPaneCollapsed = cfg.detailPaneCollapsed
+        sidebarWidth = CGFloat(cfg.paneSidebarWidth)
+        rightWidth = CGFloat(cfg.paneDetailWidth)
+        UserDefaults.standard.set(cfg.uiLanguage, forKey: "uiLanguage")
+        if !cfg.groupOrder.isEmpty { Settings.groupOrder = cfg.groupOrder }
+        Settings.displayOrder = cfg.displayOrder
+
+        applySidebarCollapse(animated: false)
+        applyDetailCollapse(animated: false)
+        sidebar.reload(presets: state.presets,
+                       screens: screens,
+                       categories: wallpaperCategories(),
+                       statuses: displayStatusMap().perDisplay,
+                       aggregate: displayStatusMap().aggregate,
+                       selection: displaySelection,
+                       librarySelection: librarySelection,
+                       presetSelection: presetSelection,
+                       categoryCovers: categoryCoverMap())
+        relayoutGridColumns()
+        flashStatus(L10n.t("config.imported", cfg.presets.count))
     }
 
     // MARK: 新手引导
