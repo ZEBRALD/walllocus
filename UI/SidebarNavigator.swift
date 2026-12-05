@@ -26,6 +26,7 @@ enum DisplayStatus {
 
 enum SidebarSelection: Equatable {
     case preset(String)      // WallpaperPreset.id
+    case playlist(String)    // Playlist.id
     case display(String)     // 显示器 UUID；空串代表"全部显示器"
     case allDisplays
     /// 壁纸库分类筛选：nil = 全部，非 nil = 该子文件夹名
@@ -167,6 +168,7 @@ final class SidebarNavigator: NSView {
     var onSelect: ((SidebarSelection) -> Void)?
     /// 点「保存当前为预设」
     var onSavePreset: (() -> Void)?
+    var onNewPlaylist: (() -> Void)?
     /// 预设右键菜单（传入 preset id）
     var onPresetMenu: ((String, NSView) -> NSMenu?)?
     /// 分类行的右键菜单。参数为分类名（nil 表示「全部」）。
@@ -189,7 +191,9 @@ final class SidebarNavigator: NSView {
     private var selectedDisplay: SidebarSelection?
     private var selectedLibrary: SidebarSelection?
     private var selectedPreset: SidebarSelection?
+    private var selectedPlaylist: SidebarSelection?
     private var presets: [WallpaperPreset] = []
+    private var playlists: [Playlist] = []
     private var screens: [NSScreen] = []
     private var categories: [String] = []
     /// 每个分类的封面图路径（取该分类第一张素材），用于渲染缩略图方块
@@ -211,6 +215,8 @@ final class SidebarNavigator: NSView {
             case group(String)
             case preset(WallpaperPreset)
             case presetGroup(String)   // 预设分组名（虚拟文件夹）
+            case playlist(Playlist)
+            case newPlaylist
             case display(String, String)   // (id, 标题)
             case allDisplays
             case savePreset
@@ -224,6 +230,7 @@ final class SidebarNavigator: NSView {
     /// 底部信息区（当前选中项的名称 + 素材）
     private let libraryGroup = Node(.group("library"))
     private let presetGroup = Node(.group("preset"))
+    private let playlistGroup = Node(.group("playlist"))
     private let displayGroup = Node(.group("display"))
     /// 分组顺序：由设置决定，默认「显示器 > 壁纸库 > 预设」。
     /// 每次读取都按当前设置排序，这样改设置后只需 reload 即可生效。
@@ -232,6 +239,7 @@ final class SidebarNavigator: NSView {
             ("display", displayGroup),
             ("library", libraryGroup),
             ("preset", presetGroup),
+            ("playlist", playlistGroup),
         ]
         let order = Settings.groupOrder
         var result: [Node] = []
@@ -356,6 +364,10 @@ final class SidebarNavigator: NSView {
                 break
             case .presetGroup:
                 // 分组行只负责展开/折叠，由 outline 自己处理
+                break
+            case .newPlaylist:
+                self.onNewPlaylist?()
+            case .playlist:
                 break
             case .allDisplays:
                 self.selectedDisplay = .allDisplays
@@ -483,8 +495,10 @@ final class SidebarNavigator: NSView {
                 displaySelection: SidebarSelection? = nil,
                 librarySelection: SidebarSelection? = nil,
                 presetSelection: SidebarSelection? = nil,
-                categoryCovers: [String: String] = [:]) {
+                categoryCovers: [String: String] = [:],
+                playlists: [Playlist] = []) {
         self.presets = presets
+        self.playlists = playlists
         self.categoryCovers = categoryCovers
         self.screens = screens
         self.categories = categories
@@ -537,6 +551,11 @@ final class SidebarNavigator: NSView {
             presetNodes.append(Node(.savePreset))
             presetGroup.children = presetNodes
 
+            // 播放列表：平铺 + 末尾「新建」动作行
+            var playlistNodes = playlists.map { Node(.playlist($0)) }
+            playlistNodes.append(Node(.newPlaylist))
+            playlistGroup.children = playlistNodes
+
             var displayNodes: [Node] = [Node(.allDisplays)]
             for s in screens {
                 displayNodes.append(Node(.display(screenIDOf(s), screenTitleOf(s))))
@@ -567,6 +586,8 @@ final class SidebarNavigator: NSView {
             selectedLibrary = selection
         case .preset:
             selectedPreset = selection
+        case .playlist:
+            selectedPlaylist = selection
         }
         syncOutlineSelection()
     }
@@ -600,6 +621,15 @@ final class SidebarNavigator: NSView {
         syncOutlineSelection()
     }
 
+    /// 递归找播放列表节点（可能有分组层级）
+    private func findPlaylistNode(in nodes: [Node], id: String) -> Node? {
+        for n in nodes {
+            if case .playlist(let p) = n.kind, p.id == id { return n }
+            if let hit = findPlaylistNode(in: n.children, id: id) { return hit }
+        }
+        return nil
+    }
+
     private func findNode(for selection: SidebarSelection) -> Node? {
         switch selection {
         case .allDisplays:
@@ -614,6 +644,9 @@ final class SidebarNavigator: NSView {
                 if case .preset(let p) = $0.kind { return p.id == id }
                 return false
             }
+        case .playlist(let id):
+            // 播放列表可能有分组，递归找
+            return findPlaylistNode(in: playlistGroup.children, id: id)
         case .library(let cat):
             return libraryGroup.children.first {
                 if case .library(let c) = $0.kind { return c == cat }
@@ -745,9 +778,18 @@ final class SidebarNavigator: NSView {
         case .display(let id, _):
             selectedDisplay = .display(id)
             onSelect?(.display(id))
+        case .playlist(let pl):
+            selectedPlaylist = .playlist(pl.id)
+            onSelect?(.playlist(pl.id))
         case .preset(let p):
             selectedPreset = .preset(p.id)
             onSelect?(.preset(p.id))
+        case .playlist(let pl):
+            selectedPlaylist = .playlist(pl.id)
+            onSelect?(.playlist(pl.id))
+        case .newPlaylist:
+            // 动作行
+            break
         case .savePreset, .newCategory:
             // 动作行：回调已由 onClickRow 触发，这里只撤掉选中。
             suppressCallback = true
@@ -883,9 +925,17 @@ extension SidebarNavigator: NSOutlineViewDataSource, NSOutlineViewDelegate {
             switch which {
             case "library": label.stringValue = L10n.t("nav.library")
             case "preset":  label.stringValue = L10n.t("nav.presets")
+            case "playlist": label.stringValue = L10n.t("nav.playlists")
             default:        label.stringValue = L10n.t("nav.displays")
             }
             return label
+
+        case .playlist(let pl):
+            return iconCell(symbol: "play.square.stack", title: pl.name, dim: false)
+
+        case .newPlaylist:
+            return iconCell(symbol: "plus.circle",
+                            title: L10n.t("playlist.new"), dim: true)
 
         case .preset(let p):
             return presetCell(p)

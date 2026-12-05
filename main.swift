@@ -1336,6 +1336,13 @@ final class WallpaperManager {
         let token = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
         ) { _ in
+            // onEnd 模式下这一条播完就该换下一张，由播放列表引擎接管；
+            // 否则（固定壁纸 / 按时间推进的列表）原地循环重播。
+            if let list = PlaylistRegistry.shared.playlist(for: id),
+               list.advanceMode == .onEnd {
+                PlaylistEngine.shared.handleItemFinished(displayID: id)
+                return
+            }
             player.seek(to: CMTime.zero)
             player.play()
         }
@@ -1617,8 +1624,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
     /// 预设缩略图缓存：路径 → (图, 解码像素)。与网格缓存分开，
     /// 因为它的目标分辨率更高，共池会互相降级。
     private var presetCoverCache: [String: (image: NSImage, px: CGFloat)] = [:]
+    /// 播放列表网格的画布与滚动视图
+    private weak var playlistCanvas: FlippedCanvasView?
+    private weak var playlistScroll: NSScrollView?
+    private weak var playlistGridView: NSView?
+    /// 播放列表编辑器（窗口关闭前不能被释放）
+    private var playlistEditor: PlaylistEditorWindow?
     /// 中栏当前显示哪种视图（三选一）
-    private enum MiddleMode { case library, presets, displays }
+    private enum MiddleMode { case library, presets, displays, playlists }
     private var middleMode: MiddleMode = .library
     /// 显示器卡片的网格容器（刷新时重建内容，自动换行避免撑破窗口）
     private weak var displayCardsCanvas: FlippedCanvasView?
@@ -1642,6 +1655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
     private var displaySelection: SidebarSelection = .allDisplays
     private var librarySelection: SidebarSelection = .library(nil)
     private var presetSelection: SidebarSelection?
+    private var playlistSelection: SidebarSelection?
     /// 搜索过滤词（空 = 不过滤）
     private var searchQuery: String = ""
     /// 当前壁纸库筛选（nil = 全部）
@@ -1888,6 +1902,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
         DropCoordinator.shared.onApply = { [weak self] path, screen in
             self?.applyWallpaper(path: path, displayID: screenID(screen))
         }
+        sidebar.onNewPlaylist = { [weak self] in self?.newPlaylist() }
         sidebar.onSavePreset = { [weak self] in
             guard let self else { return }
             self.savePreset()
@@ -2689,6 +2704,8 @@ final class CircleGlassButton: NSButton {
                 return clampToStep(Settings.gridColumnCount)
             case .presets:
                 return clampToStep(Settings.presetColumnCount)
+            case .playlists:
+                return clampToStep(Settings.presetColumnCount)
             case .displays:
                 // 未手动设置过时按屏数取档：4 块屏 → 5 列，3 块屏 → 3 列
                 let saved = Settings.displayColumnCount
@@ -2703,6 +2720,9 @@ final class CircleGlassButton: NSButton {
                 Settings.gridColumnCount = v
                 relayoutGridColumns(animated: true)
                 thumbnailGrid.reloadFilteredStyle()
+            case .playlists:
+                Settings.presetColumnCount = v
+                layoutPlaylistGrid()
             case .presets:
                 let oldW = cardWidthEstimate()
                 Settings.presetColumnCount = v
@@ -3301,6 +3321,126 @@ final class CircleGlassButton: NSButton {
         canvas.frame = NSRect(x: 0, y: 0, width: w, height: y + 8)
     }
 
+    // MARK: 播放列表网格（中栏）
+
+    /// 中栏的播放列表网格，与图库 / 预设 / 显示器四者互斥。
+    private func makePlaylistGridView() -> NSView {
+        let host = DisplayCardsHostView()
+        host.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(scroll)
+
+        let canvas = FlippedCanvasView()
+        canvas.translatesAutoresizingMaskIntoConstraints = true
+        canvas.autoresizingMask = [.width]
+        scroll.documentView = canvas
+
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: host.topAnchor, constant: 60),
+            scroll.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
+
+        host.onLayout = { [weak self] in self?.layoutPlaylistGrid() }
+        playlistCanvas = canvas
+        playlistScroll = scroll
+        return host
+    }
+
+    /// 重建播放列表卡片
+    private func reloadPlaylistGrid() {
+        guard let canvas = playlistCanvas else { return }
+        for v in canvas.subviews { v.removeFromSuperview() }
+
+        let q = searchQuery.lowercased()
+        let visible = q.isEmpty
+            ? state.playlists
+            : state.playlists.filter { $0.name.lowercased().contains(q) }
+
+        for pl in visible {
+            let card = PresetCardView()
+            card.translatesAutoresizingMaskIntoConstraints = true
+            card.autoresizingMask = []
+            // 封面取列表里第一张还在的素材
+            var cover: NSImage?
+            if let path = pl.items.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+                let px = max(240, cardWidthEstimate()) * 2
+                if let cg = ThumbnailStore.largeImage(for: path, maxPixel: px) {
+                    cover = NSImage(cgImage: cg,
+                                    size: NSSize(width: cg.width, height: cg.height))
+                }
+            }
+            card.configure(id: pl.id,
+                           name: pl.name,
+                           subtitle: L10n.t("playlist.summary", pl.items.count,
+                                            Int(pl.intervalSeconds)),
+                           cover: cover,
+                           selected: playlistSelection == .playlist(pl.id))
+            card.onClick = { [weak self] in
+                guard let self else { return }
+                self.playlistSelection = .playlist(pl.id)
+                self.sidebar.select(.playlist(pl.id))
+                self.showPlaylistDetail(playlistID: pl.id)
+                self.reloadPlaylistGrid()
+            }
+            card.onContextMenu = { [weak self, weak card] event in
+                guard let self, let card,
+                      let menu = self.makePlaylistMenu(id: card.presetID, view: card) else { return }
+                NSMenu.popUpContextMenu(menu, with: event, for: card)
+            }
+            canvas.addSubview(card)
+        }
+
+        if visible.isEmpty && !searchQuery.isEmpty {
+            let label = NSTextField(labelWithString: L10n.t("empty.noPlaylistMatch"))
+            label.font = NSFont.systemFont(ofSize: 13)
+            label.textColor = .tertiaryLabelColor
+            label.sizeToFit()
+            let w = playlistScroll?.contentView.bounds.width ?? 600
+            label.frame.origin = NSPoint(x: max(0, (w - label.frame.width) / 2), y: 60)
+            canvas.addSubview(label)
+        }
+        layoutPlaylistGrid()
+    }
+
+    /// 播放列表卡片布局（与预设同一套）
+    private func layoutPlaylistGrid() {
+        guard let canvas = playlistCanvas,
+              let clip = playlistScroll?.contentView else { return }
+        let cards = canvas.subviews.compactMap { $0 as? PresetCardView }
+        let w = clip.bounds.width > 1 ? clip.bounds.width : canvas.bounds.width
+        guard w > 1 else { return }
+        guard !cards.isEmpty else {
+            canvas.frame = NSRect(x: 0, y: 0, width: w, height: 0)
+            return
+        }
+        let inset: CGFloat = 20
+        let gap: CGFloat = 16
+        let usable = max(80, w - inset * 2)
+        let perRow = max(1, Settings.presetColumnCount)
+        let cardW = (usable - gap * CGFloat(perRow - 1)) / CGFloat(perRow)
+        let cardH = cardW * 9.0 / 16.0 + 48
+        var y: CGFloat = 8
+        var i = 0
+        while i < cards.count {
+            let rowCount = min(perRow, cards.count - i)
+            for c in 0..<rowCount {
+                let card = cards[i + c]
+                card.frame = NSRect(x: inset + CGFloat(c) * (cardW + gap),
+                                    y: y, width: cardW, height: cardH)
+            }
+            y += cardH + gap
+            i += rowCount
+        }
+        canvas.frame = NSRect(x: 0, y: 0, width: w, height: y + 8)
+    }
+
     // MARK: 显示器卡片拖拽排序
 
     /// 拖拽开始：记住被拖的卡片与其初始位置
@@ -3429,6 +3569,7 @@ final class CircleGlassButton: NSButton {
         case .library: return L10n.t("top.searchPlaceholder")
         case .presets: return L10n.t("search.presets")
         case .displays: return L10n.t("search.displays")
+        case .playlists: return L10n.t("search.playlists")
         }
     }
 
@@ -3451,6 +3592,7 @@ final class CircleGlassButton: NSButton {
         thumbnailGrid.isHidden = (mode != .library)
         presetGridView?.isHidden = (mode != .presets)
         displayCardsView?.isHidden = (mode != .displays)
+        playlistGridView?.isHidden = (mode != .playlists)
         libraryEmptyLabel?.isHidden = (mode != .library)
         showingPresetGrid = (mode == .presets)
         showingDisplayCards = (mode == .displays)
@@ -3472,6 +3614,11 @@ final class CircleGlassButton: NSButton {
             layoutDisplayCards()
             topTitle?.stringValue = L10n.t("nav.displays")
             topSubtitle?.stringValue = L10n.t("header.displayCount", screens.count)
+        case .playlists:
+            reloadPlaylistGrid()
+            layoutPlaylistGrid()
+            topTitle?.stringValue = L10n.t("nav.playlists")
+            topSubtitle?.stringValue = L10n.t("header.playlistCount", state.playlists.count)
         }
     }
 
@@ -3566,7 +3713,12 @@ final class CircleGlassButton: NSButton {
         presetGrid.isHidden = true
         presetGridView = presetGrid
 
-        for v in [toolbar, thumbnailGrid, emptyCard, banner, displayCards, presetGrid] { pane.addSubview(v) }
+        let playlistGrid = makePlaylistGridView()
+        playlistGrid.isHidden = true
+        playlistGridView = playlistGrid
+
+        for v in [toolbar, thumbnailGrid, emptyCard, banner,
+                  displayCards, presetGrid, playlistGrid] { pane.addSubview(v) }
 
         NSLayoutConstraint.activate([
             banner.topAnchor.constraint(equalTo: pane.topAnchor, constant: 12),
@@ -3601,6 +3753,12 @@ final class CircleGlassButton: NSButton {
             presetGrid.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
             presetGrid.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
             presetGrid.bottomAnchor.constraint(equalTo: pane.bottomAnchor),
+        ])
+        NSLayoutConstraint.activate([
+            playlistGrid.topAnchor.constraint(equalTo: pane.topAnchor),
+            playlistGrid.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
+            playlistGrid.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
+            playlistGrid.bottomAnchor.constraint(equalTo: pane.bottomAnchor),
         ])
         // 顶部内边距：避让顶部的渐变模糊层（图库本身可以滚到它下面）
         // 比顶栏高度多留 28：图片滚到顶栏下方时，
@@ -4152,6 +4310,10 @@ final class CircleGlassButton: NSButton {
             refreshLibraryIfNeeded()
             setMiddleMode(.displays)
             refreshControls()
+        case .playlist(let id):
+            playlistSelection = .playlist(id)
+            setMiddleMode(.playlists)
+            refreshControls()
         case .preset(let id):
             presetSelection = .preset(id)
             // 预设也以网格方式查看：先显示全部预设，再高亮选中的那个
@@ -4367,6 +4529,8 @@ final class CircleGlassButton: NSButton {
             reloadPresetGrid()
         case .displays:
             reloadDisplayCards()
+        case .playlists:
+            reloadPlaylistGrid()
         }
     }
 
@@ -4401,7 +4565,7 @@ final class CircleGlassButton: NSButton {
                        selection: displaySelection,
                        librarySelection: librarySelection,
                        presetSelection: presetSelection,
-                       categoryCovers: categoryCoverMap())
+                       categoryCovers: categoryCoverMap(), playlists: state.playlists)
     }
 
     @objc private func setSortKey(_ sender: NSMenuItem) {
@@ -4771,7 +4935,7 @@ final class CircleGlassButton: NSButton {
                        selection: displaySelection,
                        librarySelection: librarySelection,
                        presetSelection: presetSelection,
-                       categoryCovers: categoryCoverMap())
+                       categoryCovers: categoryCoverMap(), playlists: state.playlists)
     }
 
     /// 重命名预设：右键菜单入口
@@ -4902,7 +5066,7 @@ final class CircleGlassButton: NSButton {
                        selection: displaySelection,
                        librarySelection: librarySelection,
                        presetSelection: presetSelection,
-                       categoryCovers: categoryCoverMap())
+                       categoryCovers: categoryCoverMap(), playlists: state.playlists)
         refreshControls()
     }
 
@@ -5260,12 +5424,37 @@ final class CircleGlassButton: NSButton {
         }
     }
 
+    /// 右栏顶部的作用域文案：优先显示「该屏正在播放的播放列表」，
+    /// 让人一眼看出这块屏处于哪种模式（固定壁纸 / 轮播）。
+    private func playlistStatusText() -> String? {
+        guard let s = targetScreens.first else { return nil }
+        let did = screenID(s)
+        guard let listID = state.playlistAssignment[did],
+              let pl = state.playlists.first(where: { $0.id == listID }) else { return nil }
+        let idx = (state.playlistCursor[did] ?? 0) + 1
+        return L10n.t("playlist.nowPlaying", pl.name, min(idx, pl.items.count), pl.items.count)
+    }
+
+    /// 停止某块屏的轮播，回到「没有分配」的状态。
+    @objc private func stopPlaylistOnTarget() {
+        for s in targetScreens {
+            let did = screenID(s)
+            PlaylistEngine.shared.stop(displayID: did)
+            StateStore.shared.update { st in
+                st.playlistAssignment.removeValue(forKey: did)
+                st.playlistCursor.removeValue(forKey: did)
+            }
+        }
+        WallpaperManager.shared.applyAll()
+        refreshControls()
+    }
+
     private func refreshControls() {
         updateHeaderTitle()
         loadPresetButton.isHidden = true
         loadPresetButton.isEnabled = false
         guard let item = selectedItem else {
-            scopeLabel.stringValue = L10n.t("win.scope.none")
+            scopeLabel.stringValue = playlistStatusText() ?? L10n.t("win.scope.none")
 
             // 信息框显示的是「当前显示器」的状态，与有没有选中素材无关
             refreshSidebarInfo()
@@ -5288,7 +5477,8 @@ final class CircleGlassButton: NSButton {
         let scopeName = targetDisplayID.isEmpty
             ? L10n.t("common.allDisplaysCount", screens.count)
             : (screens.first { screenID($0) == targetDisplayID }.map { screenTitle($0) } ?? L10n.t("common.unknownDisplay"))
-        scopeLabel.stringValue = L10n.t("win.scope", scopeName, item.displayName)
+        scopeLabel.stringValue = playlistStatusText()
+            ?? L10n.t("win.scope", scopeName, item.displayName)
 
         // 左栏信息框：显示器状态（与选中哪一个素材无关）
         refreshSidebarInfo()
@@ -6509,6 +6699,12 @@ final class CircleGlassButton: NSButton {
     /// 停止是破坏性的（三块屏要重新一个个配），所以先把分配快照存进 state，
     /// 按钮随即变成「还原壁纸」，点一下就能回到停掉之前的完整配置。
     @objc private func stopAll() {
+        // 有屏在轮播时，这个按钮的语义是「停止轮播」——
+        // 否则点一下会把所有屏的壁纸都清空，与按钮标题不符。
+        if playlistStatusText() != nil {
+            stopPlaylistOnTarget()
+            return
+        }
         if state.canRestoreStopped && state.assignment.isEmpty {
             restoreStopped()
             return
@@ -6566,7 +6762,7 @@ final class CircleGlassButton: NSButton {
                        selection: displaySelection,
                        librarySelection: librarySelection,
                        presetSelection: presetSelection,
-                       categoryCovers: categoryCoverMap())
+                       categoryCovers: categoryCoverMap(), playlists: state.playlists)
     }
 
     private func refreshPresetButtons() {
@@ -6715,6 +6911,12 @@ final class CircleGlassButton: NSButton {
     ///   没壁纸但有快照    -> 「还原壁纸」可用
     ///   没壁纸也没快照    -> 置灰
     private func refreshStopButton() {
+        // 有屏在轮播时，这个按钮的作用是「停止轮播」而非「停止全部壁纸」
+        if playlistStatusText() != nil {
+            stopButton.title = L10n.t("playlist.stop")
+            stopButton.isEnabled = true
+            return
+        }
         if state.assignment.isEmpty && state.canRestoreStopped {
             stopButton.title = L10n.t("win.restoreAll")
             stopButton.isEnabled = true
@@ -6780,6 +6982,145 @@ final class CircleGlassButton: NSButton {
             PlaylistEngine.shared.start(displayID: displayID,
                                         playlist: list,
                                         from: state.playlistCursor[displayID] ?? 0)
+        }
+    }
+
+    /// 新建一个播放列表（初始包含当前目标屏正在用的那张图，如果有）
+    private func newPlaylist() {
+        let alert = NSAlert()
+        alert.messageText = L10n.t("playlist.new")
+        alert.addButton(withTitle: L10n.t("common.ok"))
+        alert.addButton(withTitle: L10n.t("common.cancel"))
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = L10n.t("playlist.name")
+        field.stringValue = L10n.t("playlist.new")
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return }
+
+        var pl = Playlist(name: name)
+        if let s = targetScreens.first, let path = state.assignment[screenID(s)] {
+            pl.items = [path]
+        }
+        StateStore.shared.update { st in st.playlists.append(pl) }
+        setMiddleMode(.playlists)
+        reloadPlaylistGrid()
+        playlistSelection = .playlist(pl.id)
+        sidebar.select(.playlist(pl.id))
+        showPlaylistDetail(playlistID: pl.id)
+    }
+
+    /// 选中某个播放列表：右栏显示它的详情。
+    private func showPlaylistDetail(playlistID: String) {
+        guard let pl = state.playlists.first(where: { $0.id == playlistID }) else { return }
+        previewPane.show(path: pl.items.first,
+                         fallbackText: L10n.t("preview.noImage"))
+        updateFileInfo(for: nil)
+        adjustControlsEnabled(false)
+        assignButton.isEnabled = false
+        removeButton.isEnabled = false
+        loadPresetButton.isHidden = true
+        refreshStopButton()
+        refreshPresetButtons()
+        updateStatus()
+    }
+
+    /// 播放列表的右键菜单
+    private func makePlaylistMenu(id: String, view: NSView) -> NSMenu? {
+        guard let pl = state.playlists.first(where: { $0.id == id }) else { return nil }
+        let menu = NSMenu()
+
+        let play = NSMenuItem(title: L10n.t("playlist.playOnDisplay"),
+                              action: #selector(playPlaylistFromMenu(_:)),
+                              keyEquivalent: "")
+        play.target = self
+        play.representedObject = pl.id
+        menu.addItem(play)
+
+        let edit = NSMenuItem(title: L10n.t("playlist.edit"),
+                              action: #selector(editPlaylistFromMenu(_:)),
+                              keyEquivalent: "")
+        edit.target = self
+        edit.representedObject = pl.id
+        menu.addItem(edit)
+
+        menu.addItem(.separator())
+
+        let del = NSMenuItem(title: L10n.t("playlist.delete"),
+                             action: #selector(deletePlaylistFromMenu(_:)),
+                             keyEquivalent: "")
+        del.target = self
+        del.representedObject = pl.id
+        menu.addItem(del)
+        return menu
+    }
+
+    /// 在当前目标屏上播放这个列表
+    @objc private func playPlaylistFromMenu(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let pl = state.playlists.first(where: { $0.id == id }) else { return }
+        let targets = targetScreens
+        guard !targets.isEmpty else { return }
+        for s in targets {
+            let did = screenID(s)
+            StateStore.shared.update { st in
+                // 与固定壁纸互斥：设播放列表就清掉该屏的 assignment
+                st.playlistAssignment[did] = pl.id
+                st.playlistCursor[did] = 0
+                st.assignment.removeValue(forKey: did)
+            }
+            PlaylistEngine.shared.start(displayID: did, playlist: pl, from: 0)
+        }
+        WallpaperManager.shared.applyAll()
+        flashStatus(L10n.t("playlist.started", pl.name))
+        refreshControls()
+    }
+
+    @objc private func editPlaylistFromMenu(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        presentPlaylistEditor(id: id)
+    }
+
+    @objc private func deletePlaylistFromMenu(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let pl = state.playlists.first(where: { $0.id == id }) else { return }
+        // 停止仍在用它的屏
+        for (did, listID) in state.playlistAssignment where listID == id {
+            PlaylistEngine.shared.stop(displayID: did)
+        }
+        StateStore.shared.update { st in
+            st.playlists.removeAll { $0.id == id }
+            for (did, listID) in st.playlistAssignment where listID == id {
+                st.playlistAssignment.removeValue(forKey: did)
+                st.playlistCursor.removeValue(forKey: did)
+            }
+        }
+        reloadPlaylistGrid()
+        flashStatus(L10n.t("playlist.deleted", pl.name))
+    }
+
+    /// 播放列表编辑器：先做参数部分（间隔 / 循环 / 随机 / 推进方式），
+    /// 条目增删下一轮补。
+    private func presentPlaylistEditor(id: String) {
+        guard let pl = state.playlists.first(where: { $0.id == id }) else { return }
+        // 编辑器要跨方法存活，存成属性（局部变量会随 alert 结束被释放）
+        let editor = playlistEditor ?? PlaylistEditorWindow()
+        playlistEditor = editor
+        editor.present(playlist: pl, library: state.library) { [weak self] updated in
+            guard let self else { return }
+            StateStore.shared.update { st in
+                if let i = st.playlists.firstIndex(where: { $0.id == updated.id }) {
+                    st.playlists[i] = updated
+                }
+            }
+            // 正在播就按新参数重启
+            for (did, listID) in self.state.playlistAssignment where listID == updated.id {
+                PlaylistEngine.shared.start(displayID: did, playlist: updated,
+                                            from: self.state.playlistCursor[did] ?? 0)
+            }
+            self.reloadPlaylistGrid()
+            self.showPlaylistDetail(playlistID: updated.id)
         }
     }
 
@@ -6877,7 +7218,7 @@ final class CircleGlassButton: NSButton {
                        selection: displaySelection,
                        librarySelection: librarySelection,
                        presetSelection: presetSelection,
-                       categoryCovers: categoryCoverMap())
+                       categoryCovers: categoryCoverMap(), playlists: state.playlists)
         relayoutGridColumns()
         flashStatus(L10n.t("config.imported", cfg.presets.count))
     }
@@ -7655,7 +7996,7 @@ final class CircleGlassButton: NSButton {
                        selection: displaySelection,
                        librarySelection: librarySelection,
                        presetSelection: presetSelection,
-                       categoryCovers: categoryCoverMap())
+                       categoryCovers: categoryCoverMap(), playlists: state.playlists)
 
         guard !covered.isEmpty else {
             fullscreenLabel.stringValue = ""

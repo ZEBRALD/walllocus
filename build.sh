@@ -19,7 +19,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Rendering.swift and SharedConfig.swift are AppKit-free so both targets can link them.
 SOURCES=("$DIR/main.swift" "$DIR/L10n.swift" "$DIR/Rendering.swift" \
          "$DIR/SharedConfig.swift" "$DIR/ThumbnailStore.swift" "$DIR/ThumbnailGrid.swift" "$DIR/DropZoneView.swift" \
-         "$DIR/UI/SidebarNavigator.swift" "$DIR/UI/DisplayCardView.swift" "$DIR/UI/PresetGridView.swift" "$DIR/UI/PresetThumbStack.swift" \
+         "$DIR/UI/SidebarNavigator.swift" "$DIR/UI/DisplayCardView.swift" "$DIR/UI/PresetGridView.swift" "$DIR/UI/PlaylistEditorWindow.swift" "$DIR/UI/PresetThumbStack.swift" \
          "$DIR/UI/PreviewPane.swift" "$DIR/UI/ScreenDropOverlay.swift" "$DIR/UI/DropCoordinator.swift")
 
 compile_arch() {
