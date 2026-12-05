@@ -1410,8 +1410,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
     private var displayCardsView: NSView?
     /// 当前中栏是否处于「显示器卡片」模式
     private var showingDisplayCards = false
-    /// 显示器卡片的横排容器（刷新时重建内容）
-    private weak var displayCardsStack: NSStackView?
+    /// 显示器卡片的网格容器（刷新时重建内容，自动换行避免撑破窗口）
+    private weak var displayCardsCanvas: FlippedCanvasView?
+    private weak var displayCardsScroll: NSScrollView?
     /// 显示器卡片缩略图的本地缓存：路径 → (图, 已解码的像素尺寸)。
     /// 单独缓存是因为它的目标分辨率远高于网格卡片，不能共用缩略图池。
     private var displayThumbCache: [String: (image: NSImage, px: CGFloat)] = [:]
@@ -1876,6 +1877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
                 guard let self else { return }
                 self.updateMiddleWidth()
                 self.relayoutGridColumns()
+                self.relayoutDisplayCardsIfNeeded()
                 self.updateSearchForm()
                 // 窗口缩放后 AppKit 会重置红绿灯位置，需要重新对齐。
                 //
@@ -2527,50 +2529,99 @@ final class CircleGlassButton: NSButton {
     /// 左栏只留「名称 + 状态点」做快速切换，分辨率、当前壁纸这些
     /// 详细信息全放这里 —— 左栏因此能彻底去掉底部信息框，回归纯导航。
     private func makeDisplayCardsView() -> NSView {
-        let host = NSView()
+        let host = DisplayCardsHostView()
         host.translatesAutoresizingMaskIntoConstraints = false
 
-        let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.alignment = .top
-        stack.spacing = 16
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        host.addSubview(stack)
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(scroll)
 
-        // 直接钉在容器左上，不套滚动视图 ——
-        // 用 NSClipView 当文档视图时高度约束不容易撑开，
-        // 实测卡片会被压到窗口底部。显示器通常只有 1~3 块，
-        // 横向排列不需要滚动。
+        // 用普通 NSView 当画布、自己算位置（流式换行）。
+        //
+        // 试过 NSGridView：卡片的缩略图高度是按屏比例约束出来的，
+        // 而网格又会反过来要求卡片有确定高度，两边互相牵制，
+        // 实测布局直接错乱、卡片全部叠在一起。
+        // 自己算 frame 最简单也最可控：给定列数，均分宽度、按行排下去。
+        let canvas = FlippedCanvasView()
+        // documentView 用纯 frame（与网格的 collection 一致）。
+        // 之前给它加了 widthAnchor 约束又手动改 frame，两者互相覆盖，
+        // 表现为「切回来时第三张卡片消失」——约束把宽度改回去了，卡片被裁掉。
+        canvas.translatesAutoresizingMaskIntoConstraints = true
+        canvas.autoresizingMask = [.width]
+        scroll.documentView = canvas
+
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: host.topAnchor, constant: 4),
-            stack.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: host.trailingAnchor, constant: -20),
+            scroll.topAnchor.constraint(equalTo: host.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: host.bottomAnchor),
         ])
 
-        displayCardsStack = stack
+        // 重排由宿主视图的 layout 驱动：中栏宽度的变化来源太多
+        // （左栏折叠、右栏折叠、窗口缩放、分隔条拖拽、视图首次显示），
+        // 逐个接必然漏；而所有这些最终都会让宿主重新布局。
+        host.onLayout = { [weak self] in
+            self?.layoutDisplayCards()
+        }
+        displayCardsCanvas = canvas
+        displayCardsScroll = scroll
         return host
     }
+    /// 卡片布局：一行横向排列，**等宽但不等高**，各按自身屏幕比例。
+    ///
+    /// 三个要点：
+    /// 1. 宽度均分 —— 不固定，否则中栏变窄时装不下会撑宽窗口；
+    /// 2. 每张宽度必须相同，否则竖屏卡片的缩略图会把卡片顶得更宽；
+    /// 3. **高度各按各的比例**，不做整行对齐。竖屏（9:16）卡片自然更高，
+    ///    横屏卡片更矮，下面不该有多余留白 —— 那留白纯粹是「强行等高」造成的。
+    private func layoutDisplayCards() {
+        guard let canvas = displayCardsCanvas,
+              let clip = displayCardsScroll?.contentView else { return }
+        let cards = canvas.subviews.compactMap { $0 as? DisplayCardView }
 
-    /// 按用户自定义顺序返回屏幕列表。
-    ///
-    /// 顺序存在 `Settings.displayOrder`（屏幕 UUID 数组）里，
-    /// 用户可以在显示器卡片区拖拽调整，使其与实际桌面的物理排列一致。
-    /// 没排过的屏幕（新插上来的）按系统顺序追加在后面。
-    /// 判断某块屏是否为主屏。
-    ///
-    /// NSScreen 每次调用 NSScreen.screens 都可能返回新的包装实例，
-    /// 用 == 比较对象不可靠 —— 表现为「主屏标记跑到别的卡片上」。
-    /// 这里比较 deviceDescription 里的屏幕编号，那是稳定的。
+        let w = clip.bounds.width > 1 ? clip.bounds.width : canvas.bounds.width
+        // 说明：直接用 clipView 的宽度 —— 那是 Auto Layout 算出来的真值。
+        guard w > 1 else { return }
+
+        guard !cards.isEmpty else {
+            canvas.frame = NSRect(x: 0, y: 0, width: w, height: 0)
+            return
+        }
+
+        let inset: CGFloat = 20
+        let gap: CGFloat = 16
+        let usable = max(80, w - inset * 2)
+        let n = CGFloat(cards.count)
+        let cardW = max(60, (usable - gap * (n - 1)) / n)
+
+        var maxH: CGFloat = 0
+        for (i, card) in cards.enumerated() {
+            let h = card.preferredHeight(forWidth: cardW)
+            card.frame = NSRect(x: inset + CGFloat(i) * (cardW + gap),
+                                y: 8,
+                                width: cardW,
+                                height: h)
+            maxH = max(maxH, h)
+        }
+        // documentView 的尺寸由这里全权负责（它不参与 Auto Layout）。
+        // 宽度必须每次都写成 clipView 的宽度 —— NSScrollView 不会自动
+        // 调整 documentView 的宽，不写就会停在折叠前的旧宽度上，
+        // 表现为「中栏变宽了但卡片还是原来那么小，右侧空一大块」。
+        canvas.frame = NSRect(x: 0, y: 0, width: w, height: maxH + 24)
+    }
+
     private func isMainScreen(_ s: NSScreen) -> Bool {
         func number(_ scr: NSScreen) -> NSNumber? {
             scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
         }
-        guard let a = number(s), let b = NSScreen.main.flatMap(number) else {
-            return s == NSScreen.main
-        }
+        guard let a = number(s),
+              let first = screens.first,
+              let b = number(first) else { return false }
         return a == b
     }
-
     private func orderedScreens() -> [NSScreen] {
         let saved = Settings.displayOrder
         guard !saved.isEmpty else { return screens }
@@ -2591,24 +2642,16 @@ final class CircleGlassButton: NSButton {
 
     /// 重建显示器卡片内容（屏幕数量、当前壁纸、状态都可能变）
     private func reloadDisplayCards() {
-        guard let stack = displayCardsStack else { return }
-        for v in stack.arrangedSubviews {
-            stack.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
+        guard let canvas = displayCardsCanvas else { return }
+        for v in canvas.subviews { v.removeFromSuperview() }
+
         let st = displayStatusMap()
-        // 按用户拖出来的顺序排列；未排过的屏（新插的）追加到末尾。
-        // 这样卡片顺序能反映实际桌面的相对位置。
         let ordered = orderedScreens()
         for s in ordered {
             let id = screenID(s)
             let card = DisplayCardView()
-            card.translatesAutoresizingMaskIntoConstraints = false
-            card.widthAnchor.constraint(equalToConstant: 300).isActive = true
+            card.frame = NSRect(x: 0, y: 0, width: 260, height: 200)
 
-            // 先取缓存（命中就同步显示），未命中异步解码后回填。
-            // 之前只查缓存、不触发解码，第一次进这个视图永远是「未设置壁纸」，
-            // 与左栏的绿点自相矛盾 —— 那是状态点读的是 assignment，不是缩略图。
             // 卡片缩略图比网格卡片大得多（约 300pt × Retina），
             // 用共享的 320px 缓存会糊。这里按需要单独解码并本地缓存。
             let assignedPath = state.assignment[id]
@@ -2626,7 +2669,7 @@ final class CircleGlassButton: NSButton {
                 }
             }
 
-            // 该屏的构图（状态里按「屏 × 素材」存，这里取该屏当前那张图的）
+            // 该屏的构图（状态里按「屏 × 素材」存，取该屏当前那张图的）
             let adj = assignedPath.flatMap { state.adjustments[id]?[$0] } ?? .default
             let screenSize = CGSize(width: s.frame.width, height: s.frame.height)
 
@@ -2639,12 +2682,12 @@ final class CircleGlassButton: NSButton {
                            adjustment: adj,
                            selected: targetDisplayID == id)
 
-            // 拖拽换位 + 点击选中（拖拽手势会在移动超过阈值后接管，
-            // 单纯点击仍走 onClick）
-            stack.addArrangedSubview(card)
-            attachDrag(to: card, in: stack)
+            canvas.addSubview(card)
+            attachDrag(to: card)
         }
+        layoutDisplayCards()
     }
+
 
 
     // MARK: 显示器卡片拖拽排序
@@ -2656,7 +2699,7 @@ final class CircleGlassButton: NSButton {
     private var draggingGhost: NSView?
 
     /// 给卡片装上拖拽手势（左右拖动即可换位，松手后写回顺序）
-    private func attachDrag(to card: DisplayCardView, in stack: NSStackView) {
+    private func attachDrag(to card: DisplayCardView) {
         let pan = NSPanGestureRecognizer(target: self, action: #selector(handleCardPan(_:)))
         card.addGestureRecognizer(pan)
         card.onClick = { [weak self, weak card] in
@@ -2671,15 +2714,13 @@ final class CircleGlassButton: NSButton {
 
     @objc private func handleCardPan(_ g: NSPanGestureRecognizer) {
         guard let card = g.view as? DisplayCardView,
-              let stack = displayCardsStack else { return }
-        let p = g.location(in: stack)
+              let grid = displayCardsCanvas,
+              let host = grid.superview else { return }
+        let p = g.location(in: host)
 
         switch g.state {
         case .began:
             draggingCard = card
-            stack.wantsLayer = true
-            // 拖起来的那张卡片：抬高层级 + 加投影 + 轻微放大，
-            // 让它明确「被拎起来了」，其余卡片留在原位不跟手。
             card.wantsLayer = true
             card.layer?.zPosition = 100
             card.layer?.shadowColor = NSColor.black.cgColor
@@ -2693,16 +2734,11 @@ final class CircleGlassButton: NSButton {
                 card.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
             }, completionHandler: nil)
 
-            // 原卡片先半透明（作为「占位」），真正跟手的是下面这张浮层快照。
-            // 只靠 NSStackView 换位的话，卡片是「瞬移」到目标位置的，
-            // 手指与卡片之间没有任何连接感 —— 这就是「拖了没反馈」的根因。
             card.alphaValue = 0.35
             if let snap = card.snapshotImage() {
                 let ghost = NSImageView()
                 ghost.image = snap
                 ghost.wantsLayer = true
-                // 圆角必须显式给 —— 快照是矩形位图，不裁的话浮层是个方角方块，
-                // 与卡片本身的 10pt 圆角对不上（拖起来像贴了张纸）。
                 ghost.layer?.cornerRadius = 10
                 ghost.layer?.masksToBounds = true
                 ghost.alphaValue = 0.95
@@ -2710,58 +2746,73 @@ final class CircleGlassButton: NSButton {
                 ghost.layer?.shadowOpacity = 0.5
                 ghost.layer?.shadowRadius = 16
                 ghost.layer?.shadowOffset = CGSize(width: 0, height: -8)
-                ghost.frame = card.frame
-                stack.addSubview(ghost)
+                ghost.frame = card.convert(card.bounds, to: host)
+                host.addSubview(ghost)
                 draggingGhost = ghost
-                draggingStartX = card.frame.minX - p.x
+                draggingStartX = ghost.frame.minX - p.x
             }
 
         case .changed:
-            // 浮层跟随光标
-            if let ghost = draggingGhost {
-                ghost.frame.origin.x = p.x + draggingStartX
-            }
-            // 找到光标落在哪张卡片的范围内，把被拖的卡片插到那个位置。
-            // 这里换位本身不加动画：加的话每次跨过一张卡都要等 0.16s，
-            // 连续拖动时会明显滞后。直接换位、由手随光标移动来提供反馈。
-            guard let target = stack.arrangedSubviews
-                .compactMap({ $0 as? DisplayCardView })
-                .first(where: { $0 !== card && $0.frame.contains(p) }) else { return }
-            guard let from = stack.arrangedSubviews.firstIndex(of: card),
-                  let to = stack.arrangedSubviews.firstIndex(of: target) else { return }
-            if from != to {
-                stack.removeArrangedSubview(card)
-                stack.insertArrangedSubview(card, at: to)
-            }
+            draggingGhost?.frame.origin.x = p.x + draggingStartX
 
         case .ended, .cancelled:
             draggingCard = nil
+            let dropX = draggingGhost?.frame.midX ?? p.x
             draggingGhost?.removeFromSuperview()
             draggingGhost = nil
             card.alphaValue = 1
-            // 恢复抬起的视觉
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.14
-                ctx.allowsImplicitAnimation = true
-                card.layer?.transform = CATransform3DIdentity
-                card.layer?.shadowOpacity = 0
-                card.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
-            }, completionHandler: { [weak card] in
-                card?.layer?.zPosition = 0
-            })
+            card.layer?.transform = CATransform3DIdentity
+            card.layer?.shadowOpacity = 0
+            card.layer?.zPosition = 0
+            card.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
 
-            // 把最终顺序写回设置。
-            //
-            // 每张卡片自带 screenIdentifier —— 不能按「卡片当前位置的下标」
-            // 去查旧数组，那个下标在拖拽过程中已经变过，映射会错位。
-            let ids = stack.arrangedSubviews
-                .compactMap { ($0 as? DisplayCardView)?.screenIdentifier }
-            if ids.count == screens.count { Settings.displayOrder = ids }
+            let current = orderedScreens()
+            guard let fromIdx = current.firstIndex(where: { screenID($0) == card.screenIdentifier })
+            else { return }
+            let centers = visibleCardCenters()
+            guard centers.count == current.count else { return }
+            var target = fromIdx
+            var bestDist = abs(centers[fromIdx] - dropX)
+            for i in 0..<centers.count where i != fromIdx {
+                let d = abs(centers[i] - dropX)
+                if d < bestDist { bestDist = d; target = i }
+            }
+            if target != fromIdx {
+                var next = current
+                let moved = next.remove(at: fromIdx)
+                next.insert(moved, at: target)
+                Settings.displayOrder = next.map { screenID($0) }
+                reloadDisplayCards()
+            }
 
         default:
             break
         }
     }
+
+    /// 各卡片中心点在网格容器坐标系里的 x（按当前显示顺序）
+    /// 各卡片中心点的 x（按当前显示顺序）
+    private func visibleCardCenters() -> [CGFloat] {
+        guard let canvas = displayCardsCanvas else { return [] }
+        return canvas.subviews
+            .compactMap { $0 as? DisplayCardView }
+            .sorted { $0.frame.minY == $1.frame.minY
+                ? $0.frame.minX < $1.frame.minX
+                : $0.frame.minY < $1.frame.minY }
+            .map { $0.frame.midX }
+    }
+    /// 中栏宽度变化时重排卡片。
+    ///
+    /// 宽度**不能自己赋值**：canvas 的宽由 Auto Layout（等于 clipView 宽）驱动，
+    /// 手动写 frame.size.width 会与约束打架 —— 表现为切走再切回来卡片整体变小。
+    /// 这里只负责重排位置与高度。
+    private func relayoutDisplayCardsIfNeeded() {
+        // 不检查 showingDisplayCards：中栏宽度变化时卡片即使暂时隐藏，
+        // 其 frame 也该同步到新宽度，否则一显示出来就是旧的（溢出）。
+        guard displayCardsCanvas != nil else { return }
+        layoutDisplayCards()
+    }
+
 
     /// 切换中栏在「图库网格」与「显示器卡片」之间显示哪个。
     private func setDisplayCardsVisible(_ visible: Bool) {
@@ -2774,6 +2825,9 @@ final class CircleGlassButton: NSButton {
         }
         guard visible else { return }
         reloadDisplayCards()
+        // 布局稳定后 canvas 会通过 onResize 回调重排，
+        // 这里先按当前已知宽度排一次，避免出现一帧空白。
+        layoutDisplayCards()
         // 标题要写到顶栏那两份 label —— 那才是可见的标题，
         // libraryHeaderTitle 是已废弃的中栏旧标题（写了看不到）。
         topTitle?.stringValue = L10n.t("nav.displays")
@@ -6017,6 +6071,7 @@ final class CircleGlassButton: NSButton {
         // 中栏宽度变了，列数要重算
         DispatchQueue.main.async { [weak self] in
             self?.relayoutGridColumns()
+            self?.relayoutDisplayCardsIfNeeded()
             self?.syncDetailDocSize()
         }
     }
@@ -7077,6 +7132,34 @@ app.run()
 final class FlippedView: NSView {
     override var isFlipped: Bool { true }
     /// 布局时通知外部（右栏用它把自己的文档视图按内容重新量高）
+    var onLayout: (() -> Void)?
+
+    override func layout() {
+        super.layout()
+        onLayout?()
+    }
+}
+
+/// 左上角为原点的画布，负责在可视区宽度变化时通知外部重排卡片。
+///
+/// 为什么靠 layout() 而不是在各个「折叠/展开」的调用点手动重排：
+/// 中栏宽度的变化来源太多（左栏折叠、右栏折叠、窗口缩放、分隔条拖拽、
+/// 甚至视图首次显示），逐个接迟早漏一个。而所有这些最终都会让 clipView
+/// 重新布局 —— 在这里比对宽度是唯一不漏的挂点。
+final class FlippedCanvasView: NSView {
+    override var isFlipped: Bool { true }
+
+}
+
+/// 显示器卡片区的宿主视图。
+///
+/// 它由 Auto Layout 钉在容器上，所以中栏宽度一变（左栏折叠、右栏折叠、
+/// 窗口缩放、分隔条拖拽）必然触发它的 layout。在这里通知重排，
+/// 比在画布上等 layout 可靠 —— 画布是 documentView，
+/// 它的 autoresizingMask 不会随 clipView 变宽而自动生效，
+/// 宽度不变就不会触发 layout，回调永远不来。
+final class DisplayCardsHostView: NSView {
+    /// 布局发生时回调（每次）
     var onLayout: (() -> Void)?
 
     override func layout() {

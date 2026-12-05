@@ -60,6 +60,8 @@ final class DisplayCardView: NSView {
     /// 拖拽排序时按它写回顺序，不依赖「卡片当前在 stack 里的下标」——
     /// 那个下标在拖拽过程中已经变过，用它映射会把顺序写错。
     private(set) var screenIdentifier: String = ""
+    /// 该屏的真实像素尺寸（算缩略图宽高比与建议高度都要用）
+    private(set) var screenSize: CGSize = .zero
 
     private let nameLabel = NSTextField(labelWithString: "")
     private let resLabel = NSTextField(labelWithString: "")
@@ -141,7 +143,11 @@ final class DisplayCardView: NSView {
             thumb.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             thumb.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             thumb.topAnchor.constraint(equalTo: resLabel.bottomAnchor, constant: 10),
-            thumb.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
+            // 缩略图**贴顶不撑底**：高度由宽高比决定，
+            // 卡片被拉高时（同一行里对齐到最高的那张）多余空间落到底部，
+            // 而不是把缩略图往下推 —— 否则每张卡片的图都垂直居中了，
+            // 看起来像「图片掉到卡片下半截」。
+            thumb.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -14),
 
             emptyHint.centerXAnchor.constraint(equalTo: thumb.centerXAnchor),
             emptyHint.centerYAnchor.constraint(equalTo: thumb.centerYAnchor),
@@ -158,6 +164,7 @@ final class DisplayCardView: NSView {
                    adjustment: Adjustment,
                    selected: Bool) {
         screenIdentifier = identifier
+        self.screenSize = screenSize
         nameLabel.stringValue = name
         resLabel.stringValue = "\(Int(screenSize.width))×\(Int(screenSize.height))"
         mainBadge.stringValue = isMain ? L10n.t("common.mainScreen") : ""
@@ -183,6 +190,18 @@ final class DisplayCardView: NSView {
         emptyHint.isHidden = wallpaper != nil
         isSelected = selected
         updateAppearance()
+    }
+
+
+    /// 给定宽度时的建议高度。
+    /// 缩略图按屏幕比例算高，加上标题区固定 46pt 与内边距。
+    func preferredHeight(forWidth w: CGFloat) -> CGFloat {
+        let contentW = max(1, w - 28)          // 左右各 14
+        let ratio = screenSize.height > 1 && screenSize.width > 1
+            ? screenSize.height / screenSize.width
+            : 9.0 / 16.0
+        let thumbH = contentW * ratio
+        return 46 + thumbH + 14 + 10           // 标题区 + 缩略图 + 下边距 + 间隙
     }
 
     private func updateAppearance() {
