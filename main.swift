@@ -460,6 +460,55 @@ struct WallpaperPreset: Codable, Identifiable, Equatable {
     var displayCount: Int { assignment.count }
 }
 
+/// 一个播放列表：把「一块屏用一张壁纸」升级为「一块屏用一个序列」。
+struct Playlist: Codable, Equatable, Identifiable {
+    var id: String = UUID().uuidString
+    var name: String
+    /// 有序条目：只存素材路径，与 library 解耦。
+    /// 素材被删时只跳过那一条，不作废整个列表 ——
+    /// 否则用户整理素材库会连带毁掉所有播放列表。
+    var items: [String] = []
+
+    /// 推进方式
+    var advanceMode: AdvanceMode = .timer
+    /// advanceMode == .timer 时每张停留秒数
+    var intervalSeconds: Double = 30
+    /// 是否循环整个列表（false 则播到最后停留）
+    var loops: Bool = true
+    /// 随机顺序（与 loops 独立：可随机且循环）
+    var shuffles: Bool = false
+
+    enum AdvanceMode: String, Codable {
+        case timer     // 按时间切换（图片必需，视频也可用）
+        case onEnd     // 播放完毕切换（仅对视频有意义）
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, items, advanceMode, intervalSeconds, loops, shuffles
+    }
+
+    init(name: String) { self.name = name }
+
+    /// 手写解码：新字段缺失时回落到默认值，
+    /// 不能依赖自动合成（它不会使用属性默认值，缺 key 直接抛错）。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        items = try c.decodeIfPresent([String].self, forKey: .items) ?? []
+        advanceMode = (try? c.decodeIfPresent(AdvanceMode.self, forKey: .advanceMode))
+            .flatMap { $0 } ?? .timer
+        intervalSeconds = try c.decodeIfPresent(Double.self, forKey: .intervalSeconds) ?? 30
+        loops = try c.decodeIfPresent(Bool.self, forKey: .loops) ?? true
+        shuffles = try c.decodeIfPresent(Bool.self, forKey: .shuffles) ?? false
+    }
+
+    /// 界面上显示的摘要
+    var summary: String {
+        "\(items.count)"
+    }
+}
+
 /// 可移植的配置快照（供导出/导入用）。
 ///
 /// 不直接导出 AppState：那里面 `library` 是磁盘索引、`assignment` 是
@@ -506,6 +555,12 @@ struct AppState: Codable {
     var stoppedAssignment: [String: String]? = nil
     /// 用户保存的壁纸配置预设，可一键加载
     var presets: [WallpaperPreset] = []
+    /// 播放列表
+    var playlists: [Playlist] = []
+    /// 显示器 UUID -> 正在播放的 Playlist id（与 assignment 互斥）
+    var playlistAssignment: [String: String] = [:]
+    /// 显示器 UUID -> 播到第几条（重启后从这条继续）
+    var playlistCursor: [String: Int] = [:]
 
     /// 手写解码：新版本加字段时必须让旧数据仍能读出。
     ///
@@ -515,6 +570,7 @@ struct AppState: Codable {
     enum CodingKeys: String, CodingKey {
         case library, assignment, adjustments, muted, lastSelectedItem
         case stoppedAssignment, presets
+        case playlists, playlistAssignment, playlistCursor
     }
 
     init() {}
@@ -549,6 +605,25 @@ struct AppState: Codable {
         } else {
             presets = []
         }
+        // 播放列表同样逐条解码：坏一条只丢一条
+        if var arr = try? c.nestedUnkeyedContainer(forKey: .playlists) {
+            var out: [Playlist] = []
+            while !arr.isAtEnd {
+                if let sub = try? arr.superDecoder(),
+                   let one = try? Playlist(from: sub) {
+                    out.append(one)
+                } else {
+                    _ = try? arr.decode(Playlist.self)
+                }
+            }
+            playlists = out
+        } else {
+            playlists = []
+        }
+        playlistAssignment = try c.decodeIfPresent([String: String].self,
+                                                   forKey: .playlistAssignment) ?? [:]
+        playlistCursor = try c.decodeIfPresent([String: Int].self,
+                                               forKey: .playlistCursor) ?? [:]
     }
 
     /// 当前是否有可还原的「刚才被停掉的分配」
@@ -1111,7 +1186,16 @@ final class WallpaperManager {
         for screen in screens {
             let id = screenID(screen)
             alive.insert(id)
-            guard let path = state.assignment[id],
+            // 播放列表优先：该屏在轮播时，路径由 cursor 决定，
+            // 不再读 assignment（两者互斥，见设计文档）。
+            var resolved: String? = state.assignment[id]
+            if let listID = state.playlistAssignment[id],
+               let list = state.playlists.first(where: { $0.id == listID }),
+               !list.items.isEmpty {
+                let idx = min(max(0, state.playlistCursor[id] ?? 0), list.items.count - 1)
+                resolved = list.items[idx]
+            }
+            guard let path = resolved,
                   FileManager.default.fileExists(atPath: path) else {
                 remove(id)
                 continue
@@ -1121,6 +1205,18 @@ final class WallpaperManager {
         }
         for id in Array(entries.keys) where !alive.contains(id) { remove(id) }
         pruneCache()
+    }
+
+    /// 给指定的显示器应用一张壁纸（播放列表推进时用）。
+    /// 复用 applyAll 的单屏路径，但只影响那一块屏。
+    func applyPath(_ path: String,
+                   adjustment: Adjustment,
+                   muted: Bool,
+                   displayID: String) {
+        guard let screen = NSScreen.screens.first(where: { screenID($0) == displayID }) else {
+            return
+        }
+        apply(path: path, adj: adjustment, muted: muted, screen: screen, id: displayID)
     }
 
     private func apply(path: String, adj: Adjustment, muted: Bool, screen: NSScreen, id: String) {
@@ -1650,6 +1746,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
                 return
             }
         }
+        // 播放列表引擎接线：引擎不直接持有 AppState，
+        // 通过这两个闭包读写「哪块屏在放哪个列表、播到第几条」。
+        PlaylistRegistry.shared.provider = { [weak self] in
+            self?.state ?? AppState()
+        }
+        PlaylistRegistry.shared.updater = { displayID, index in
+            StateStore.shared.update { st in st.playlistCursor[displayID] = index }
+        }
+        PlaylistEngine.shared.onAdvance = { [weak self] displayID, path in
+            guard let self else { return }
+            // 沿用该屏为这张图存的构图，而不是重置成默认
+            let adj = self.state.adjustment(display: displayID, item: path)
+            WallpaperManager.shared.applyPath(path,
+                                             adjustment: adj,
+                                             muted: self.state.muted,
+                                             displayID: displayID)
+        }
+        restorePlaylists()
+
         buildMenu()
         reloadScreens()
         ThumbnailItem.fillsSquare = Settings.gridSquareFill
@@ -6658,6 +6773,16 @@ final class CircleGlassButton: NSButton {
         refreshControls()
     }
 
+    /// 启动时恢复各屏的播放列表轮播。
+    private func restorePlaylists() {
+        for (displayID, listID) in state.playlistAssignment {
+            guard let list = state.playlists.first(where: { $0.id == listID }) else { continue }
+            PlaylistEngine.shared.start(displayID: displayID,
+                                        playlist: list,
+                                        from: state.playlistCursor[displayID] ?? 0)
+        }
+    }
+
     // MARK: 配置导出 / 导入
 
     /// 把当前配置收集成可移植快照。
@@ -7995,3 +8120,109 @@ final class SearchField: NSSearchField {
 /// 之前的版本把 drawingRect 压成「文字高度」，空框时高度趋近 0，
 /// 编辑区退化成一条没有高度的线 —— 打不了字。
 /// 正确做法是只做**垂直居中**：保持原有高度，把文字在框内居中。
+
+/// 播放列表推进引擎。
+///
+/// 职责单一：**只决定「现在该给这块屏放什么」**，不碰窗口、不管 UI。
+/// 每块屏独立计时器 —— 某块屏因全屏应用暂停时不该连带影响其它屏。
+final class PlaylistEngine {
+    static let shared = PlaylistEngine()
+
+    /// 每块屏一个计时器
+    private var timers: [String: Timer] = [:]
+    /// 计时器回调（由 AppDelegate 注入，避免引擎直接依赖界面）
+    var onAdvance: ((_ displayID: String, _ path: String) -> Void)?
+
+    private init() {}
+
+    /// 开始/重启某块屏的轮播
+    func start(displayID: String, playlist: Playlist, from cursor: Int = 0) {
+        stop(displayID: displayID)
+        guard !playlist.items.isEmpty else { return }
+        // onEnd 模式不靠计时器，由视频结束事件驱动
+        guard playlist.advanceMode == .timer else { return }
+        let interval = max(3, playlist.intervalSeconds)
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.advance(displayID: displayID)
+        }
+        // 必须注册到 .common：否则拖拽/菜单等事件跟踪期间不触发。
+        // （FullscreenMonitor 已踩过这个坑）
+        RunLoop.main.add(t, forMode: .common)
+        timers[displayID] = t
+    }
+
+    func stop(displayID: String) {
+        timers[displayID]?.invalidate()
+        timers.removeValue(forKey: displayID)
+    }
+
+    func stopAll() {
+        for (_, t) in timers { t.invalidate() }
+        timers.removeAll()
+    }
+
+    /// 手动或定时推进到下一张
+    func advance(displayID: String) {
+        guard let list = PlaylistRegistry.shared.playlist(for: displayID) else { return }
+        guard !list.items.isEmpty else { return }
+        let cur = PlaylistRegistry.shared.cursor(for: displayID)
+        let next = PlaylistRegistry.shared.nextIndex(displayID: displayID, list: list)
+        guard next != cur || list.loops else {
+            // 不循环且已到末尾：停在这里
+            stop(displayID: displayID)
+            return
+        }
+        PlaylistRegistry.shared.setCursor(displayID: displayID, index: next)
+        let path = list.items[next]
+        onAdvance?(displayID, path)
+    }
+
+    /// 视频播完（onEnd 模式）
+    func handleItemFinished(displayID: String) {
+        guard let list = PlaylistRegistry.shared.playlist(for: displayID),
+              list.advanceMode == .onEnd else { return }
+        advance(displayID: displayID)
+    }
+}
+
+/// 播放列表与状态的桥接：读写 cursor、判断某屏在放哪个列表。
+/// 单独抽出来是为了让 PlaylistEngine 不直接持有 AppState。
+final class PlaylistRegistry {
+    static let shared = PlaylistRegistry()
+    var provider: (() -> AppState)?
+    var updater: ((_ displayID: String, _ cursor: Int) -> Void)?
+
+    private init() {}
+
+    func playlist(for displayID: String) -> Playlist? {
+        guard let provider, let st = Optional(provider()),
+              let id = st.playlistAssignment[displayID] else { return nil }
+        return st.playlists.first { $0.id == id }
+    }
+
+    func cursor(for displayID: String) -> Int {
+        guard let provider else { return 0 }
+        return provider().playlistCursor[displayID] ?? 0
+    }
+
+    func setCursor(displayID: String, index: Int) {
+        updater?(displayID, index)
+    }
+
+    /// 计算下一个有效下标（跳过已不在库中的路径）。
+    func nextIndex(displayID: String, list: Playlist) -> Int {
+        let count = list.items.count
+        guard count > 0 else { return 0 }
+        let cur = cursor(for: displayID)
+        var idx = cur
+        for _ in 0..<count {
+            idx += 1
+            if idx >= count {
+                if list.loops { idx = 0 } else { return cur }
+            }
+            // 跳过已删除的素材
+            if FileManager.default.fileExists(atPath: list.items[idx]) { return idx }
+        }
+        return cur
+    }
+}
