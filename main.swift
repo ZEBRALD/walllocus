@@ -426,6 +426,36 @@ struct WallpaperPreset: Codable, Identifiable, Equatable {
     /// 只是用户想分类摆放。这样迁移成本最低，拖动换组也只是一次赋值。
     var group: String = ""
 
+    /// 手写解码：让旧数据（没有 group 字段）仍能读出。
+    ///
+    /// 自动合成的 Codable **不会使用属性默认值** —— 缺 key 就抛 keyNotFound。
+    /// 这正是本次事故的原因：给 Preset 加了 group 之后，旧预设全部解码失败，
+    /// 外层 `decodeIfPresent ?? []` 把整个数组吞成空，下一次保存就落盘成
+    /// `"presets": []`，用户预设彻底消失。
+    enum CodingKeys: String, CodingKey {
+        case id, name, assignment, adjustments, createdAt, group
+    }
+
+    init() { self.name = "" }
+
+    init(name: String, assignment: [String: String] = [:],
+         adjustments: [String: [String: Adjustment]] = [:]) {
+        self.name = name
+        self.assignment = assignment
+        self.adjustments = adjustments
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        assignment = try c.decodeIfPresent([String: String].self, forKey: .assignment) ?? [:]
+        adjustments = try c.decodeIfPresent([String: [String: Adjustment]].self,
+                                            forKey: .adjustments) ?? [:]
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
+    }
+
     /// 界面上显示的摘要，例如「3 块屏」
     var displayCount: Int { assignment.count }
 }
@@ -499,7 +529,26 @@ struct AppState: Codable {
         lastSelectedItem = try c.decodeIfPresent(String.self, forKey: .lastSelectedItem)
         stoppedAssignment = try c.decodeIfPresent([String: String].self,
                                                   forKey: .stoppedAssignment)
-        presets = try c.decodeIfPresent([WallpaperPreset].self, forKey: .presets) ?? []
+        // 预设逐条解码：任何一条坏掉只丢那一条，绝不整批归零。
+        //
+        // 之前是 decodeIfPresent([WallpaperPreset].self) ?? [] —— 单个元素
+        // 解码失败会让整个数组抛错，外层 ?? 把它吞成空数组，下一次保存就
+        // 把空数组落盘，用户的预设全部消失（2026-12-05 实际发生过）。
+        if var arr = try? c.nestedUnkeyedContainer(forKey: .presets) {
+            var out: [WallpaperPreset] = []
+            while !arr.isAtEnd {
+                if let sub = try? arr.superDecoder(),
+                   let one = try? WallpaperPreset(from: sub) {
+                    out.append(one)
+                } else {
+                    // 跳过这一条：消费掉它，否则 while 会死循环
+                    _ = try? arr.decode(WallpaperPreset.self)
+                }
+            }
+            presets = out
+        } else {
+            presets = []
+        }
     }
 
     /// 当前是否有可还原的「刚才被停掉的分配」
@@ -779,6 +828,22 @@ enum Settings {
             return v == 3 || v == 5 || v == 7 || v == 9 ? v : 5
         }
         set { UserDefaults.standard.set(newValue, forKey: "gridColumnCount") }
+    }
+
+    /// 预设网格的列数，独立于图库。默认 3。
+    static var presetColumnCount: Int {
+        get {
+            let v = UserDefaults.standard.integer(forKey: "presetColumnCount")
+            return v > 0 ? v : 3
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "presetColumnCount") }
+    }
+
+    /// 显示器卡片的列数，独立于其它两处。
+    /// 默认 = 屏数（一排铺满）；用户按过加/减号后以他设定的为准。
+    static var displayColumnCount: Int {
+        get { UserDefaults.standard.integer(forKey: "displayColumnCount") }
+        set { UserDefaults.standard.set(newValue, forKey: "displayColumnCount") }
     }
 
     /// 网格样式：false = 间距网格（保持原比例），true = 正方形填充
@@ -1447,6 +1512,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
     private var displayCardsView: NSView?
     /// 当前中栏是否处于「显示器卡片」模式
     private var showingDisplayCards = false
+    /// 预设网格的画布与滚动视图
+    private weak var presetCanvas: FlippedCanvasView?
+    private weak var presetScroll: NSScrollView?
+    private weak var presetGridView: NSView?
+    /// 当前中栏是否处于「预设网格」模式
+    private var showingPresetGrid = false
+    /// 预设缩略图缓存：路径 → (图, 解码像素)。与网格缓存分开，
+    /// 因为它的目标分辨率更高，共池会互相降级。
+    private var presetCoverCache: [String: (image: NSImage, px: CGFloat)] = [:]
+    /// 中栏当前显示哪种视图（三选一）
+    private enum MiddleMode { case library, presets, displays }
+    private var middleMode: MiddleMode = .library
     /// 显示器卡片的网格容器（刷新时重建内容，自动换行避免撑破窗口）
     private weak var displayCardsCanvas: FlippedCanvasView?
     private weak var displayCardsScroll: NSScrollView?
@@ -1696,7 +1773,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
         DropCoordinator.shared.onApply = { [weak self] path, screen in
             self?.applyWallpaper(path: path, displayID: screenID(screen))
         }
-        sidebar.onSavePreset = { [weak self] in self?.savePreset() }
+        sidebar.onSavePreset = { [weak self] in
+            guard let self else { return }
+            self.savePreset()
+            // 新预设立刻出现在网格里
+            if self.showingPresetGrid { self.reloadPresetGrid() }
+        }
         sidebar.onNewCategory = { [weak self] in self?.newCategory() }
         sidebar.onPresetMenu = { [weak self] id, view in
             self?.makePresetMenu(id: id, view: view)
@@ -2269,18 +2351,42 @@ final class CircleGlassButton: NSButton {
         // 搜索框
         searchField.placeholderString = L10n.t("top.searchPlaceholder")
         searchField.font = NSFont.systemFont(ofSize: 12)
+        // 双保险：cell 被替换后 isEditable 会丢，这里再声明一次
+        searchField.isEditable = true
+        searchField.isSelectable = true
         searchField.isBordered = false
         searchField.wantsLayer = true
-        searchField.layer?.cornerRadius = 14
+        searchField.layer?.cornerRadius = 15
+        searchField.layer?.masksToBounds = true
         searchField.layer?.backgroundColor = NSColor(white: 0, alpha: 0.28).cgColor
-        // 换成垂直居中的 cell（保留放大镜与清除按钮）
-        let searchCell = VerticallyCenteredSearchCell()
-        searchCell.alignment = .center
-        searchCell.placeholderString = L10n.t("top.searchPlaceholder")
-        searchField.cell = searchCell
-        searchField.alignment = .center
+        // 圆角与文字留白由 cell 的绘制区域控制。
+        // NSSearchField 在 isBordered=false 时仍会按内容内缩绘制，
+        // 不设 inset 的话文字贴着左边缘、圆角也被内部绘制盖掉（实测）。
+        (searchField.cell as? NSSearchFieldCell)?.bezelStyle = .roundedBezel
+        // 系统焦点环是方角描边，套在圆角搜索框上非常突兀（实测截图里就是
+        // 一个蓝色长方形框）。关掉它，聚焦状态改用圆角边框自己表达。
+        searchField.focusRingType = .none
+        // 用标准 NSSearchFieldCell，不换成自定义 cell。
+        //
+        // 之前换成了 VerticallyCenteredSearchCell，它的 drawingRect 会把
+        // 高度压成「文字高度」—— 而搜索框为空时 attributedStringValue 高度
+        // 接近 0，编辑区域变成一个没有高度的条，点进去打不了字；
+        // 而且自绘 rect 与 NSSearchField 内部的编辑/清除按钮逻辑冲突，
+        // 连清除按钮都点不到，导致「收不起来」。
+        // 垂直居中改由 cell 的 alignment + 约束完成，不动 drawingRect。
+        searchField.alignment = .left
         searchField.target = self
         searchField.action = #selector(searchChanged)
+        // 失焦后若为空则收起：点别处时搜索框不该一直占着地方。
+        // NSSearchField 的 textDidEndEditing 是唯一稳定的失焦信号，
+        // 它不会因为「输入中回车」触发（那种不走结束编辑）。
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(searchEditingEnded(_:)),
+            name: NSControl.textDidEndEditingNotification, object: searchField)
+        // App 失活也收起
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appResignedActive(_:)),
+            name: NSApplication.didResignActiveNotification, object: nil)
         searchField.onCancel = { [weak self] in self?.cancelSearch() }
         // Esc 取消
         searchField.cell?.sendsActionOnEndEditing = false
@@ -2452,28 +2558,94 @@ final class CircleGlassButton: NSButton {
         Self.columnSteps.min(by: { abs($0 - n) < abs($1 - n) }) ?? 5
     }
 
-    /// 缩小视图 = 缩略图变小 = 列数 +2（照片 App 的减号）
+    /// 把任意数字夹到最近档位（下限 3、上限 9）。
+    private func clampToStep(_ n: Int) -> Int {
+        if n <= 3 { return 3 }
+        if n >= 9 { return 9 }
+        // 夹到最近的合法档位
+        return Self.columnSteps.min(by: { abs($0 - n) < abs($1 - n) }) ?? 5
+    }
+
+    /// 当前视图的列数（加减号作用于它）
+    private var activeColumnCount: Int {
+        get {
+            switch middleMode {
+            case .library:
+                return clampToStep(Settings.gridColumnCount)
+            case .presets:
+                return clampToStep(Settings.presetColumnCount)
+            case .displays:
+                // 未手动设置过时按屏数取档：4 块屏 → 5 列，3 块屏 → 3 列
+                let saved = Settings.displayColumnCount
+                let base = saved > 0 ? saved : screens.count
+                return clampToStep(base)
+            }
+        }
+        set {
+            let v = clampToStep(newValue)
+            switch middleMode {
+            case .library:
+                Settings.gridColumnCount = v
+                relayoutGridColumns(animated: true)
+                thumbnailGrid.reloadFilteredStyle()
+            case .presets:
+                let oldW = cardWidthEstimate()
+                Settings.presetColumnCount = v
+                layoutPresetGrid()
+                if let c = presetCanvas {
+                    animateViewportZoom(c, fromScale: oldW / max(cardWidthEstimate(), 1))
+                }
+            case .displays:
+                let oldW = displayCardWidth()
+                Settings.displayColumnCount = v
+                layoutDisplayCards()
+                if let c = displayCardsCanvas {
+                    animateViewportZoom(c, fromScale: oldW / max(displayCardWidth(), 1))
+                }
+            }
+            refreshHeaderButtons()
+        }
+    }
+    /// 缩小视图 = 缩略图变小 = 列数 +1 档（照片 App 的减号）
     @objc private func stepColumnsDown() {
-        let cur = nearestStep(Settings.gridColumnCount)
+        let cur = activeColumnCount
         let next = Self.columnSteps.first(where: { $0 > cur }) ?? Self.columnSteps.last!
-        setColumnCount(next)
+        activeColumnCount = next
     }
 
-    /// 放大视图 = 缩略图变大 = 列数 -2（照片 App 的加号）
+    /// 放大视图 = 缩略图变大 = 列数 -1 档（照片 App 的加号）
     @objc private func stepColumnsUp() {
-        let cur = nearestStep(Settings.gridColumnCount)
+        let cur = activeColumnCount
         let next = Self.columnSteps.last(where: { $0 < cur }) ?? Self.columnSteps.first!
-        setColumnCount(next)
+        activeColumnCount = next
     }
 
-    private func setColumnCount(_ n: Int) {
-        Settings.gridColumnCount = n
-        // animated: 带交叉淡入过渡（照片 App 那种「旧网格平滑变成新网格」）
-        relayoutGridColumns(animated: true)
-        // relayoutGridColumns 里若 rows 没变，setGrid 会被跳过，
-        // 此时卡片尺寸变了但网格布局没重建，需要显式重排一次。
-        thumbnailGrid.reloadFilteredStyle()
-        refreshHeaderButtons()
+    /// 给预设网格 / 显示器卡片套一层「视野缩放」过渡，与图库同一个做法。
+    ///
+    /// 布局本身（frame/iSize）无法插值，所以过渡交给一层 CALayer 变换：
+    /// 让整个内容区从旧比例缩到 1，同时旧的先不动 —— 观感就是相机推拉。
+    /// - Parameters:
+    ///   - view: 要缩放的视图（预设画布或显示器画布）
+    ///   - oldScale: 旧卡片宽 / 新卡片宽
+    private func animateViewportZoom(_ view: NSView, fromScale oldScale: CGFloat) {
+        guard abs(oldScale - 1.0) > 0.005 else { return }
+        view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        layer.masksToBounds = true
+
+        let vw = layer.bounds.width, vh = layer.bounds.height
+        guard vw > 1, vh > 1 else { return }
+        // 以左上角为不动点：缩小视图时内容从左上长出，放大时向右下收拢
+        let tx = (1 - oldScale) * (-vw / 2)
+        let ty = (1 - oldScale) * (vh / 2)
+        let from = CATransform3DConcat(CATransform3DMakeTranslation(tx, ty, 0),
+                                       CATransform3DMakeScale(oldScale, oldScale, 1))
+        let anim = CABasicAnimation(keyPath: "transform")
+        anim.fromValue = NSValue(caTransform3D: from)
+        anim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        anim.duration = Settings.paneAnimationDuration
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer.add(anim, forKey: "viewportZoom")
     }
 
     /// 网格样式切换：间距网格 ↔ 正方形填充
@@ -2492,7 +2664,12 @@ final class CircleGlassButton: NSButton {
     @objc private func expandSearch() {
         searchExpanded = true
         applySearchExpansion(animated: true)
-        window?.makeFirstResponder(searchField)
+        // Esc 之外的焦点丢失由 textDidEndEditing 处理；
+        // 这里用 next runloop 拿焦点，避免和动画的布局同帧冲突。
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            _ = self.window?.makeFirstResponder(self.searchField)
+        }
     }
 
     /// 输入为空时收起搜索框（Photos 的行为：点图标展开，清空后自动收回）。
@@ -2503,6 +2680,23 @@ final class CircleGlassButton: NSButton {
         }
         searchExpanded = false
         applySearchExpansion(animated: true)
+    }
+
+    /// 搜索框结束编辑：空则收起。
+    @objc private func searchEditingEnded(_ note: Notification) {
+        guard (note.object as? NSSearchField) === searchField else { return }
+        collapseSearchIfEmpty()
+    }
+
+    /// App 失去激活（切到别的应用）：搜索框一律收起。
+    ///
+    /// 只靠 textDidEndEditing 不够 —— 整个窗口失焦时 NSSearchField
+    /// 不一定走结束编辑，搜索框会一直占着顶栏。
+    @objc private func appResignedActive(_ note: Notification) {
+        if searchExpanded {
+            searchExpanded = false
+            applySearchExpansion(animated: true)
+        }
     }
 
     /// Esc：清空并收起。
@@ -2518,23 +2712,73 @@ final class CircleGlassButton: NSButton {
     @objc private func searchFieldLostFocus() {
         collapseSearchIfEmpty()
     }
-
     /// 让搜索在「圆钮」与「展开输入框」之间切换。
     ///
-    /// 只用同一个 NSSearchField 切换可见性，不做两个独立控件 ——
+    /// 用同一个 NSSearchField 切换显隐，不做两个独立控件 ——
     /// 两者在临界宽度上互相触发显隐会闪。
+    ///
+    /// 动画做在宽度约束上：从 0 长到目标宽度，同时淡入；
+    /// 收起则反向。纯显隐切换太突兀，尤其在顶栏这种固定位置。
     private func applySearchExpansion(animated: Bool) {
-        searchField.isHidden = !searchExpanded
-        searchToggleButton.isHidden = searchExpanded
-        // 展开后宽度跟随可用空间，收起时不参与布局
-        searchWidthConstraint?.isActive = searchExpanded
-        if searchExpanded {
-            // 宽度 = 工具区剩余空间，且不小于 140：
-            // 太窄就没有输入价值，那时不如显示圆钮。
-            let minW: CGFloat = 140
-            searchWidthConstraint?.constant = minW
+        let duration = Settings.paneAnimationDuration * 0.8
+
+        if !searchExpanded {
+            // 收起：先动画收窄再隐藏，否则会瞬间消失
+            searchToggleButton.isHidden = false
+            guard animated else {
+                searchWidthConstraint?.constant = 0
+                searchField.isHidden = true
+                searchField.alphaValue = 0
+                searchWidthConstraint?.isActive = false
+                refreshHeaderButtons()
+                return
+            }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = duration
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                ctx.allowsImplicitAnimation = true
+                searchWidthConstraint?.animator().constant = 0
+                searchField.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                guard let self, !self.searchExpanded else { return }
+                self.searchField.isHidden = true
+                self.searchWidthConstraint?.isActive = false
+                self.refreshHeaderButtons()
+            })
+            return
         }
-        refreshHeaderButtons()
+
+        // 展开
+        searchToggleButton.isHidden = true
+        searchField.isHidden = false
+        searchWidthConstraint?.isActive = true
+        let target = max(140, searchTargetWidth())
+        guard animated else {
+            searchWidthConstraint?.constant = target
+            searchField.alphaValue = 1
+            refreshHeaderButtons()
+            return
+        }
+        searchWidthConstraint?.constant = 0
+        searchField.alphaValue = 0
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            ctx.allowsImplicitAnimation = true
+            searchWidthConstraint?.animator().constant = target
+            searchField.animator().alphaValue = 1
+        }, completionHandler: { [weak self] in
+            self?.refreshHeaderButtons()
+        })
+    }
+
+    /// 搜索框展开时的目标宽度：工具区左侧剩余空间，至少 140。
+    private func searchTargetWidth() -> CGFloat {
+        guard let tools = toolsStack, let row = titleRowStack else { return 200 }
+        let available = tools.frame.minX - (row.frame.maxX + 16)
+        // 上限 240：搜索框不需要横跨半个窗口，太长反而离按钮很远。
+        // 下限 140 是没有输入价值的分界线（再窄不如只留图标）。
+        return max(120, min(180, available - 8))
     }
 
     /// 按当前可用宽度决定搜索是「圆钮」还是「展开的长条」。
@@ -2558,7 +2802,7 @@ final class CircleGlassButton: NSButton {
             return
         }
         if searchExpanded {
-            searchWidthConstraint?.constant = available - 8
+            searchWidthConstraint?.constant = max(120, min(180, available - 8))
         }
     }
 
@@ -2576,8 +2820,10 @@ final class CircleGlassButton: NSButton {
         // 列数到达边界时置灰（不隐藏，保持位置稳定）
         // 语义按「视图缩放」：加号放大视图=列数减少，减号缩小=列数增加。",
         // 因此列数已在最小档时加号该禁用（无法再放大），反之亦然。
-        // 用夹紧后的档位判断，避免设置里存了非法值时两个按钮都被禁用。
-        let cur = nearestStep(Settings.gridColumnCount)
+        // 用**当前视图**的列数判断，不能用图库那一份 ——
+        // 否则切到预设/显示器时按钮状态还按图库的档位算，
+        // 表现为「加号莫名其妙变灰点不了」（实测）。
+        let cur = activeColumnCount
         colPlusButton.isEnabled = cur > Self.columnSteps.first!
         colMinusButton.isEnabled = cur < Self.columnSteps.last!
 
@@ -2642,6 +2888,15 @@ final class CircleGlassButton: NSButton {
     /// 2. 每张宽度必须相同，否则竖屏卡片的缩略图会把卡片顶得更宽；
     /// 3. **高度各按各的比例**，不做整行对齐。竖屏（9:16）卡片自然更高，
     ///    横屏卡片更矮，下面不该有多余留白 —— 那留白纯粹是「强行等高」造成的。
+    /// 显示器卡片当前宽度（算缩放比例用）
+    private func displayCardWidth() -> CGFloat {
+        let w = displayCardsScroll?.contentView.bounds.width ?? 900
+        let usable = max(80, w - 40)
+        let saved = Settings.displayColumnCount
+        let n = CGFloat(clampToStep(saved > 0 ? saved : max(1, screens.count)))
+        return max(60, (usable - 16 * (n - 1)) / n)
+    }
+
     private func layoutDisplayCards() {
         guard let canvas = displayCardsCanvas,
               let clip = displayCardsScroll?.contentView else { return }
@@ -2659,17 +2914,35 @@ final class CircleGlassButton: NSButton {
         let inset: CGFloat = 20
         let gap: CGFloat = 16
         let usable = max(80, w - inset * 2)
-        let n = CGFloat(cards.count)
+        // 列数 = 顶栏设定的值，**不按屏数截断**。
+        //
+        // 之前用 min(cards.count, 列数)：3 块屏时无论怎么点加减号，
+        // 列数恒为 3、卡片宽度不变 —— 表现出来就是「显示器页面加减号没作用」。
+        // 现在按设定值分格，屏少时右侧留空，卡片随列数变窄/变宽，
+        // 加减号的视觉反馈就成立了。
+        // 用显示器自己那份列数（之前误写成了 presetColumnCount，
+        // 结果显示器页面怎么点加减号都在跟预设的档位走）。
+        let saved2 = Settings.displayColumnCount
+        let perRow = clampToStep(saved2 > 0 ? saved2 : cards.count)
+        let n = CGFloat(perRow)
         let cardW = max(60, (usable - gap * (n - 1)) / n)
 
         var maxH: CGFloat = 0
+        var y: CGFloat = 8
+        var rowH: CGFloat = 0
         for (i, card) in cards.enumerated() {
+            let col = i % perRow
             let h = card.preferredHeight(forWidth: cardW)
-            card.frame = NSRect(x: inset + CGFloat(i) * (cardW + gap),
-                                y: 8,
+            if col == 0 && i > 0 {
+                y += rowH + gap
+                rowH = 0
+            }
+            card.frame = NSRect(x: inset + CGFloat(col) * (cardW + gap),
+                                y: y,
                                 width: cardW,
                                 height: h)
-            maxH = max(maxH, h)
+            rowH = max(rowH, h)
+            maxH = y + rowH
         }
         // documentView 的尺寸由这里全权负责（它不参与 Auto Layout）。
         // 宽度必须每次都写成 clipView 的宽度 —— NSScrollView 不会自动
@@ -2711,7 +2984,11 @@ final class CircleGlassButton: NSButton {
         for v in canvas.subviews { v.removeFromSuperview() }
 
         let st = displayStatusMap()
-        let ordered = orderedScreens()
+        // 按搜索词过滤显示器名
+        let q = searchQuery.lowercased()
+        let ordered = orderedScreens().filter {
+            q.isEmpty || $0.localizedName.lowercased().contains(q)
+        }
         for s in ordered {
             let id = screenID(s)
             let card = DisplayCardView()
@@ -2750,10 +3027,164 @@ final class CircleGlassButton: NSButton {
             canvas.addSubview(card)
             attachDrag(to: card)
         }
+        // 搜索无匹配时给一条提示
+        if ordered.isEmpty && !searchQuery.isEmpty {
+            let label = NSTextField(labelWithString: L10n.t("empty.noDisplayMatch"))
+            label.font = NSFont.systemFont(ofSize: 13)
+            label.textColor = .tertiaryLabelColor
+            label.sizeToFit()
+            let w = displayCardsScroll?.contentView.bounds.width ?? 600
+            label.frame.origin = NSPoint(x: max(0, (w - label.frame.width) / 2), y: 60)
+            canvas.addSubview(label)
+        }
         layoutDisplayCards()
     }
 
 
+
+    // MARK: 预设网格（中栏）
+
+    /// 中栏的预设网格区：与图库网格、显示器卡片三者互斥。
+    private func makePresetGridView() -> NSView {
+        let host = DisplayCardsHostView()
+        host.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(scroll)
+
+        let canvas = FlippedCanvasView()
+        canvas.translatesAutoresizingMaskIntoConstraints = true
+        canvas.autoresizingMask = [.width]
+        scroll.documentView = canvas
+
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: host.topAnchor, constant: 60),
+            scroll.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
+
+        host.onLayout = { [weak self] in self?.layoutPresetGrid() }
+        presetCanvas = canvas
+        presetScroll = scroll
+        return host
+    }
+
+    /// 重建预设卡片（预设增删、改名、改分组后调用）
+    private func reloadPresetGrid() {
+        guard let canvas = presetCanvas else { return }
+        for v in canvas.subviews { v.removeFromSuperview() }
+
+        // 按搜索词过滤预设名（与图库的搜索框同一个输入，语义随页面变）
+        let q = searchQuery.lowercased()
+        let visiblePresets = q.isEmpty
+            ? state.presets
+            : state.presets.filter { $0.name.lowercased().contains(q) }
+
+        for p in visiblePresets {
+            let card = PresetCardView()
+            // 卡片由 layoutPresetGrid 直接设 frame，不能关掉 autoresizing ——
+            // 关掉之后它内部的约束会反过来把它压成 0 尺寸，
+            // 表现为「卡片只剩文字、缩略图完全空白」（实测）。
+            card.translatesAutoresizingMaskIntoConstraints = true
+            card.autoresizingMask = []
+            // 代表图：取预设里第一张还在库中的素材。
+            // 用大图解码而不是 320px 的网格缓存 —— 预设卡片约 240pt 宽，
+            // 缩略图光栅化需要 480~600px，共享缓存会明显糊。
+            let coverPath = p.assignment.values.first { path in
+                state.library.contains { $0.path == path }
+            }
+            var cover: NSImage?
+            if let path = coverPath {
+                let px = max(240, cardWidthEstimate()) * 2
+                if let hit = presetCoverCache[path], hit.px >= px - 1 {
+                    cover = hit.image
+                } else if let cg = ThumbnailStore.largeImage(for: path, maxPixel: px) {
+                    let img = NSImage(cgImage: cg,
+                                      size: NSSize(width: cg.width, height: cg.height))
+                    presetCoverCache[path] = (img, px)
+                    cover = img
+                }
+            }
+            card.configure(id: p.id,
+                           name: p.name,
+                           subtitle: L10n.t("detail.presetSummary", p.displayCount),
+                           cover: cover,
+                           selected: presetSelection == .preset(p.id))
+            card.onClick = { [weak self] in
+                guard let self else { return }
+                self.presetSelection = .preset(p.id)
+                self.sidebar.select(.preset(p.id))
+                self.showPresetDetail(presetID: p.id)
+                self.reloadPresetGrid()
+            }
+            card.onContextMenu = { [weak self, weak card] event in
+                guard let self, let card,
+                      let menu = self.makePresetMenu(id: card.presetID, view: card) else { return }
+                NSMenu.popUpContextMenu(menu, with: event, for: card)
+            }
+            canvas.addSubview(card)
+        }
+        // 搜索无匹配时给一条提示：否则整片空白，看不出是「搜不到」还是「没预设」
+        if visiblePresets.isEmpty && !searchQuery.isEmpty {
+            let label = NSTextField(labelWithString: L10n.t("empty.noPresetMatch"))
+            label.font = NSFont.systemFont(ofSize: 13)
+            label.textColor = .tertiaryLabelColor
+            label.sizeToFit()
+            let w = presetScroll?.contentView.bounds.width ?? 600
+            label.frame.origin = NSPoint(x: max(0, (w - label.frame.width) / 2), y: 60)
+            canvas.addSubview(label)
+        }
+        layoutPresetGrid()
+    }
+
+    /// 预设卡片当前的大致宽度（用于决定缩略图解码分辨率）。
+    private func cardWidthEstimate() -> CGFloat {
+        let w = presetScroll?.contentView.bounds.width ?? 900
+        let usable = max(80, w - 40)
+        let n = CGFloat(clampToStep(Settings.presetColumnCount))
+        return max(80, (usable - 16 * (n - 1)) / n)
+    }
+
+    /// 预设卡片布局：等宽多列，按可用宽度决定列数。
+    private func layoutPresetGrid() {
+        guard let canvas = presetCanvas,
+              let clip = presetScroll?.contentView else { return }
+        let cards = canvas.subviews.compactMap { $0 as? PresetCardView }
+        let w = clip.bounds.width > 1 ? clip.bounds.width : canvas.bounds.width
+        guard w > 1 else { return }
+        guard !cards.isEmpty else {
+            canvas.frame = NSRect(x: 0, y: 0, width: w, height: 0)
+            return
+        }
+
+        let inset: CGFloat = 20
+        let gap: CGFloat = 16
+        let usable = max(80, w - inset * 2)
+        // 列数用预设自己那套（默认 3 列），与图库、显示器互不影响。
+        let perRow = clampToStep(Settings.presetColumnCount)
+        let cardW = (usable - gap * CGFloat(perRow - 1)) / CGFloat(perRow)
+        // 卡片高度 = 缩略图(16:9) + 文字区
+        let cardH = cardW * 9.0 / 16.0 + 48
+
+        var y: CGFloat = 8
+        var i = 0
+        while i < cards.count {
+            let rowCount = min(perRow, cards.count - i)
+            for c in 0..<rowCount {
+                let card = cards[i + c]
+                card.frame = NSRect(x: inset + CGFloat(c) * (cardW + gap),
+                                    y: y, width: cardW, height: cardH)
+            }
+            y += cardH + gap
+            i += rowCount
+        }
+        canvas.frame = NSRect(x: 0, y: 0, width: w, height: y + 8)
+    }
 
     // MARK: 显示器卡片拖拽排序
 
@@ -2877,28 +3308,56 @@ final class CircleGlassButton: NSButton {
         guard displayCardsCanvas != nil else { return }
         layoutDisplayCards()
     }
-
-
-    /// 切换中栏在「图库网格」与「显示器卡片」之间显示哪个。
-    private func setDisplayCardsVisible(_ visible: Bool) {
-        // 标题必须每次刷新（屏幕数量会变），所以不在这里提前 return。
-        if showingDisplayCards != visible {
-            showingDisplayCards = visible
-            displayCardsView?.isHidden = !visible
-            thumbnailGrid.isHidden = visible
-            if !visible { reloadLibrary() }
+    /// 当前页面对应的搜索提示语。
+    private func searchPlaceholder(for mode: MiddleMode) -> String {
+        switch mode {
+        case .library: return L10n.t("top.searchPlaceholder")
+        case .presets: return L10n.t("search.presets")
+        case .displays: return L10n.t("search.displays")
         }
-        guard visible else { return }
-        reloadDisplayCards()
-        // 布局稳定后 canvas 会通过 onResize 回调重排，
-        // 这里先按当前已知宽度排一次，避免出现一帧空白。
-        layoutDisplayCards()
-        // 标题要写到顶栏那两份 label —— 那才是可见的标题，
-        // libraryHeaderTitle 是已废弃的中栏旧标题（写了看不到）。
-        topTitle?.stringValue = L10n.t("nav.displays")
-        topSubtitle?.stringValue = L10n.t("header.count", screens.count)
-        libraryHeaderTitle?.stringValue = L10n.t("nav.displays")
-        libraryHeaderSubtitle?.stringValue = L10n.t("header.count", screens.count)
+    }
+
+    /// 中栏三种视图（图库 / 预设网格 / 显示器卡片）互斥切换的唯一入口。
+    ///
+    /// 之前各自维护「显示时把别人藏起来」，退出路径没有对称处理 ——
+    /// 结果切到显示器时预设网格还留在屏幕上，两张内容叠在一起。
+    /// 集中到一处后，任何一次切换都保证「有且只有一个可见」。
+    private func setMiddleMode(_ mode: MiddleMode) {
+        let prev = middleMode
+        middleMode = mode
+
+        // 切页面时清空搜索：三个页面搜的东西不同，
+        // 带着上一个页面的搜索词切过去，看到的是一片空，容易以为数据丢了。
+        if prev != mode && !searchQuery.isEmpty {
+            searchQuery = ""
+            searchField.stringValue = ""
+        }
+
+        thumbnailGrid.isHidden = (mode != .library)
+        presetGridView?.isHidden = (mode != .presets)
+        displayCardsView?.isHidden = (mode != .displays)
+        libraryEmptyLabel?.isHidden = (mode != .library)
+        showingPresetGrid = (mode == .presets)
+        showingDisplayCards = (mode == .displays)
+
+        // 搜索框的提示语随页面变 —— 三个页面搜的东西不一样，
+        // 文案不跟着换会让人以为「搜的是壁纸名」。
+        searchField.placeholderString = searchPlaceholder(for: mode)
+
+        switch mode {
+        case .library:
+            if prev != .library { reloadLibrary() }
+        case .presets:
+            reloadPresetGrid()
+            layoutPresetGrid()
+            topTitle?.stringValue = L10n.t("nav.presets")
+            topSubtitle?.stringValue = L10n.t("header.presetCount", state.presets.count)
+        case .displays:
+            reloadDisplayCards()
+            layoutDisplayCards()
+            topTitle?.stringValue = L10n.t("nav.displays")
+            topSubtitle?.stringValue = L10n.t("header.displayCount", screens.count)
+        }
     }
 
     // MARK: 中栏（图库）
@@ -2987,7 +3446,12 @@ final class CircleGlassButton: NSButton {
         displayCards.isHidden = true
         displayCardsView = displayCards
 
-        for v in [toolbar, thumbnailGrid, emptyCard, banner, displayCards] { pane.addSubview(v) }
+        // 预设网格：与图库、显示器卡片三者互斥
+        let presetGrid = makePresetGridView()
+        presetGrid.isHidden = true
+        presetGridView = presetGrid
+
+        for v in [toolbar, thumbnailGrid, emptyCard, banner, displayCards, presetGrid] { pane.addSubview(v) }
 
         NSLayoutConstraint.activate([
             banner.topAnchor.constraint(equalTo: pane.topAnchor, constant: 12),
@@ -3016,6 +3480,12 @@ final class CircleGlassButton: NSButton {
             displayCards.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
             displayCards.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
             displayCards.bottomAnchor.constraint(equalTo: pane.bottomAnchor),
+        ])
+        NSLayoutConstraint.activate([
+            presetGrid.topAnchor.constraint(equalTo: pane.topAnchor),
+            presetGrid.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
+            presetGrid.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
+            presetGrid.bottomAnchor.constraint(equalTo: pane.bottomAnchor),
         ])
         // 顶部内边距：避让顶部的渐变模糊层（图库本身可以滚到它下面）
         // 比顶栏高度多留 28：图片滚到顶栏下方时，
@@ -3553,7 +4023,7 @@ final class CircleGlassButton: NSButton {
                 StateStore.shared.update { st in st.lastSelectedItem = path }
             }
             refreshLibraryIfNeeded()
-            setDisplayCardsVisible(true)
+            setMiddleMode(.displays)
             refreshControls()
         case .display(let id):
             displaySelection = .display(id)
@@ -3565,16 +4035,18 @@ final class CircleGlassButton: NSButton {
                 StateStore.shared.update { st in st.lastSelectedItem = path }
             }
             refreshLibraryIfNeeded()
-            setDisplayCardsVisible(true)
+            setMiddleMode(.displays)
             refreshControls()
         case .preset(let id):
             presetSelection = .preset(id)
+            // 预设也以网格方式查看：先显示全部预设，再高亮选中的那个
+            setMiddleMode(.presets)
             showPresetDetail(presetID: id)
         case .library(let cat):
             librarySelection = .library(cat)
             libraryFilter = cat
-            // 回到图库：隐藏卡片、恢复网格
-            setDisplayCardsVisible(false)
+            // 回到图库
+            setMiddleMode(.library)
             // 切分类时先检查磁盘有没有变化（比如刚在访达里增删过文件）
             refreshLibraryIfNeeded()
             reloadLibrary()
@@ -3727,7 +4199,7 @@ final class CircleGlassButton: NSButton {
         let oldCardW = thumbnailGrid.currentCardWidth
 
         // 列数由用户在顶栏控制，档位 3/5/7/9（与照片 App 一致）
-        let cols = Settings.gridColumnCount
+        let cols = clampToStep(Settings.gridColumnCount)
 
         // 先定网格形状，再调卡片尺寸 —— 顺序反了会被 setGrid 重建的 layout
         // 把 itemSize 覆盖回旧值（实测表现为「算的是 5 列，显示的是 4 列」）。
@@ -3751,15 +4223,14 @@ final class CircleGlassButton: NSButton {
 
     @objc private func searchChanged() {
         searchQuery = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 去抖 200ms：连续输入时只在停顿后重排一次网格。
-        // 每次按键都全量过滤 + 重建网格与侧栏，309 个素材下能明显感到卡。
+        // 去抖 200ms：连续输入时只在停顿后重排一次。
+        // 每次按键都全量过滤 + 重建视图，几百个素材下能明显感到卡。
         searchDebounce?.invalidate()
         searchDebounce = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in
-            self?.reloadLibrary()
+            self?.applySearchToCurrentMode()
         }
         // 清空后自动收起（Photos 的行为：搜索框只在有内容时占地方）
         if searchQuery.isEmpty {
-            // 延迟一点：用户可能只是全选后要重新输入
             searchCollapseTimer?.invalidate()
             searchCollapseTimer = Timer.scheduledTimer(withTimeInterval: 0.9,
                                                        repeats: false) { [weak self] _ in
@@ -3768,6 +4239,19 @@ final class CircleGlassButton: NSButton {
         } else {
             searchCollapseTimer?.invalidate()
             searchCollapseTimer = nil
+        }
+    }
+
+    /// 搜索只作用于当前视图 —— 三个页面的搜索语义不同：
+    /// 图库筛素材、预设筛预设名、显示器筛屏名。
+    private func applySearchToCurrentMode() {
+        switch middleMode {
+        case .library:
+            reloadLibrary()
+        case .presets:
+            reloadPresetGrid()
+        case .displays:
+            reloadDisplayCards()
         }
     }
 
@@ -5953,6 +6437,9 @@ final class CircleGlassButton: NSButton {
             }
         }
         refreshPresetButtons()
+        // 预设网格也在这里刷新：所有增删改名最终都会走到 reloadPresets，
+        // 挂在它里面就不用每个入口各接一次（漏一个就出现「数据变了但网格没变」）。
+        if showingPresetGrid { reloadPresetGrid() }
         // 三栏改版后预设显示在左侧导航里；这里不同步侧栏的话，
         // 保存成功的预设只会进数据，界面上看不到（实测就是这个 bug）。
         let st = displayStatusMap()
@@ -7315,14 +7802,24 @@ extension AppDelegate: NSMenuDelegate {
 /// NSSearchField 必须用 NSSearchFieldCell 才能保留放大镜/清除按钮，
 /// 所以不能直接换成 VerticallyCenteredFieldCell，只能子类化后覆写绘制矩形。
 final class VerticallyCenteredSearchCell: NSSearchFieldCell {
+    /// 只做垂直居中与左右内边距，不改高度。
+    ///
+    /// 两个踩过的坑：
+    /// 1. 早先版本把 height 压成文字高度 —— 空框时趋近 0，编辑区消失、打不了字；
+    /// 2. 用 searchButtonRect 给图标让位 —— 图标关掉后宽度为 0，缩进算不出来。
+    /// 现在固定内边距，与有没有图标无关。
+    // 左内边距要足够避开内置放大镜（约 16pt）+ 间隔
+    private let leftPad: CGFloat = 26
+    private let rightPad: CGFloat = 10
+
     override func drawingRect(forBounds rect: NSRect) -> NSRect {
         var r = super.drawingRect(forBounds: rect)
-        let textH = attributedStringValue.size().height
-        if textH > 0 && textH < r.height {
-            let dy = (r.height - textH) / 2
-            r.origin.y += dy
-            r.size.height = textH
+        let textH = max(14, attributedStringValue.size().height)
+        if r.height > textH {
+            r.origin.y += (r.height - textH) / 2
         }
+        r.origin.x = rect.minX + leftPad
+        r.size.width = max(0, rect.width - leftPad - rightPad)
         return r
     }
 
@@ -7441,10 +7938,60 @@ final class DisplayCardsHostView: NSView {
 }
 
 /// 搜索框：支持 Esc 清空并收起。
+/// 搜索框：圆角聚焦描边 + 文字垂直居中。
 final class SearchField: NSSearchField {
     var onCancel: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        installCell()
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        installCell()
+    }
+
+    private func installCell() {
+        let c = VerticallyCenteredSearchCell()
+        // 保留内置放大镜：它是 NSSearchField 的标准外观，
+        // 去掉后框里空荡荡的、也失去了「这是搜索框」的视觉提示。
+        // 与占位文字的重叠靠 drawingRect 的固定左内边距解决。
+        // 新建的 cell 默认 isEditable = false —— 直接替换掉系统 cell 会让
+        // 整个搜索框变成只读（实测：AX 角色从 TextField 退化成 StaticText，
+        // 点进去打不了字）。必须显式打开可编辑与可选中。
+        c.isEditable = true
+        c.isSelectable = true
+        c.placeholderString = placeholderString
+        cell = c
+    }
 
     override func cancelOperation(_ sender: Any?) {
         onCancel?()
     }
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { updateRing(true) }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { updateRing(false) }
+        return ok
+    }
+
+    private func updateRing(_ focused: Bool) {
+        wantsLayer = true
+        layer?.cornerRadius = 15
+        layer?.masksToBounds = true
+        layer?.borderWidth = focused ? 2 : 0
+        layer?.borderColor = focused ? NSColor.controlAccentColor.cgColor : nil
+    }
 }
+
+/// 文字垂直居中的搜索框 cell。
+///
+/// 之前的版本把 drawingRect 压成「文字高度」，空框时高度趋近 0，
+/// 编辑区退化成一条没有高度的线 —— 打不了字。
+/// 正确做法是只做**垂直居中**：保持原有高度，把文字在框内居中。
