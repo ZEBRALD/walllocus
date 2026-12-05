@@ -420,6 +420,11 @@ struct WallpaperPreset: Codable, Identifiable, Equatable {
     /// 显示器 UUID -> 素材路径 -> 调整量（只存预设里用到的）
     var adjustments: [String: [String: Adjustment]] = [:]
     var createdAt: Date = Date()
+    /// 所属分组（虚拟文件夹）。空串表示未分组。
+    ///
+    /// 用「组名」而不是嵌套结构：预设之间没有真正的父子关系，
+    /// 只是用户想分类摆放。这样迁移成本最低，拖动换组也只是一次赋值。
+    var group: String = ""
 
     /// 界面上显示的摘要，例如「3 块屏」
     var displayCount: Int { assignment.count }
@@ -1312,7 +1317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
 
     // 三栏布局新增
     private let sidebar = SidebarNavigator(frame: .zero)
-    private let searchField = NSSearchField(frame: .zero)
+    private let searchField = SearchField(frame: .zero)
     /// 点击空白结束编辑的事件监听器
     private var clickMonitor: Any?
     /// 上次扫描时记录的文件夹指纹（用于判断磁盘是否真的变了）
@@ -1372,6 +1377,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
     /// 搜索框宽度约束（跟随右栏）
     /// 搜索框左缘约束（绑定右栏左缘）
     private var searchFieldLeftConstraint: NSLayoutConstraint?
+    /// 清空搜索后延迟收起的计时器
+    private var searchCollapseTimer: Timer?
     /// 搜索框占位约束（重绑后必须取消，否则两条 leading 冲突）
     private var searchPlaceholderConstraint: NSLayoutConstraint!
     /// 右栏容器（供搜索框绑定左缘）
@@ -2244,6 +2251,10 @@ final class CircleGlassButton: NSButton {
         searchField.alignment = .center
         searchField.target = self
         searchField.action = #selector(searchChanged)
+        searchField.onCancel = { [weak self] in self?.cancelSearch() }
+        // Esc 取消
+        searchField.cell?.sendsActionOnEndEditing = false
+
         searchField.translatesAutoresizingMaskIntoConstraints = false
 
         // 占位约束：只在「还没绑定到右栏左缘」的极短时间里起作用。
@@ -2450,8 +2461,32 @@ final class CircleGlassButton: NSButton {
     /// 展开搜索框（从圆钮态）
     @objc private func expandSearch() {
         searchExpanded = true
-        applySearchExpansion(animated: false)
+        applySearchExpansion(animated: true)
         window?.makeFirstResponder(searchField)
+    }
+
+    /// 输入为空时收起搜索框（Photos 的行为：点图标展开，清空后自动收回）。
+    private func collapseSearchIfEmpty() {
+        guard searchExpanded else { return }
+        guard searchField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return
+        }
+        searchExpanded = false
+        applySearchExpansion(animated: true)
+    }
+
+    /// Esc：清空并收起。
+    @objc private func cancelSearch() {
+        searchField.stringValue = ""
+        searchChanged()
+        searchExpanded = false
+        applySearchExpansion(animated: true)
+        window?.makeFirstResponder(nil)
+    }
+
+    /// 搜索框失去焦点：空则收起。
+    @objc private func searchFieldLostFocus() {
+        collapseSearchIfEmpty()
     }
 
     /// 让搜索在「圆钮」与「展开输入框」之间切换。
@@ -3692,6 +3727,18 @@ final class CircleGlassButton: NSButton {
         searchDebounce = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in
             self?.reloadLibrary()
         }
+        // 清空后自动收起（Photos 的行为：搜索框只在有内容时占地方）
+        if searchQuery.isEmpty {
+            // 延迟一点：用户可能只是全选后要重新输入
+            searchCollapseTimer?.invalidate()
+            searchCollapseTimer = Timer.scheduledTimer(withTimeInterval: 0.9,
+                                                       repeats: false) { [weak self] _ in
+                self?.collapseSearchIfEmpty()
+            }
+        } else {
+            searchCollapseTimer?.invalidate()
+            searchCollapseTimer = nil
+        }
     }
 
     /// 过滤图库：只匹配素材名（自定义名称 + 原始文件名）。
@@ -3991,6 +4038,43 @@ final class CircleGlassButton: NSButton {
         rename.representedObject = p.id
         menu.addItem(rename)
 
+        let move = NSMenuItem(title: L10n.t("preset.moveToGroup"), action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        let known = Set(state.presets.map { $0.group }.filter { !$0.isEmpty })
+        if known.isEmpty {
+            let hint = NSMenuItem(title: L10n.t("preset.noGroups"), action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            sub.addItem(hint)
+        } else {
+            for g in known.sorted() {
+                let it = NSMenuItem(title: g,
+                                    action: #selector(assignPresetGroup(_:)),
+                                    keyEquivalent: "")
+                it.target = self
+                it.representedObject = [p.id, g]
+                it.state = (p.group == g) ? .on : .off
+                sub.addItem(it)
+            }
+            if !p.group.isEmpty {
+                sub.addItem(.separator())
+                let out = NSMenuItem(title: L10n.t("preset.removeFromGroup"),
+                                     action: #selector(assignPresetGroup(_:)),
+                                     keyEquivalent: "")
+                out.target = self
+                out.representedObject = [p.id, ""]
+                sub.addItem(out)
+            }
+        }
+        sub.addItem(.separator())
+        let newGroup = NSMenuItem(title: L10n.t("preset.newGroup"),
+                                  action: #selector(assignPresetGroup(_:)),
+                                  keyEquivalent: "")
+        newGroup.target = self
+        newGroup.representedObject = [p.id, "__new__"]
+        sub.addItem(newGroup)
+        move.submenu = sub
+        menu.addItem(move)
+
         menu.addItem(.separator())
 
         let del = NSMenuItem(title: L10n.t("preset.delete"),
@@ -4000,6 +4084,45 @@ final class CircleGlassButton: NSButton {
         del.representedObject = p.id
         menu.addItem(del)
         return menu
+    }
+
+    /// 把预设移入某分组（或新建分组 / 移出分组）。
+    ///
+    /// representedObject 是 [预设 id, 组名]；组名为 "" 表示移出，
+    /// "__new__" 表示弹窗让用户输入新组名。
+    @objc private func assignPresetGroup(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String],
+              pair.count == 2 else { return }
+        let presetID = pair[0]
+        var group = pair[1]
+
+        if group == "__new__" {
+            let alert = NSAlert()
+            alert.messageText = L10n.t("preset.newGroup")
+            alert.addButton(withTitle: L10n.t("common.ok"))
+            alert.addButton(withTitle: L10n.t("common.cancel"))
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+            field.placeholderString = L10n.t("preset.groupName")
+            alert.accessoryView = field
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            group = field.stringValue.trimmingCharacters(in: .whitespaces)
+            if group.isEmpty { return }
+        }
+
+        StateStore.shared.update { st in
+            if let i = st.presets.firstIndex(where: { $0.id == presetID }) {
+                st.presets[i].group = group
+            }
+        }
+        sidebar.reload(presets: state.presets,
+                       screens: screens,
+                       categories: wallpaperCategories(),
+                       statuses: displayStatusMap().perDisplay,
+                       aggregate: displayStatusMap().aggregate,
+                       selection: displaySelection,
+                       librarySelection: librarySelection,
+                       presetSelection: presetSelection,
+                       categoryCovers: categoryCoverMap())
     }
 
     /// 重命名预设：右键菜单入口
@@ -7165,5 +7288,14 @@ final class DisplayCardsHostView: NSView {
     override func layout() {
         super.layout()
         onLayout?()
+    }
+}
+
+/// 搜索框：支持 Esc 清空并收起。
+final class SearchField: NSSearchField {
+    var onCancel: (() -> Void)?
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancel?()
     }
 }

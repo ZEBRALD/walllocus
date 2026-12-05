@@ -210,6 +210,7 @@ final class SidebarNavigator: NSView {
         enum Kind {
             case group(String)
             case preset(WallpaperPreset)
+            case presetGroup(String)   // 预设分组名（虚拟文件夹）
             case display(String, String)   // (id, 标题)
             case allDisplays
             case savePreset
@@ -352,6 +353,9 @@ final class SidebarNavigator: NSView {
             case .savePreset:
                 self.onSavePreset?()
             case .group:
+                break
+            case .presetGroup:
+                // 分组行只负责展开/折叠，由 outline 自己处理
                 break
             case .allDisplays:
                 self.selectedDisplay = .allDisplays
@@ -509,8 +513,29 @@ final class SidebarNavigator: NSView {
             libraryGroup.children += categories.map { Node(.library($0)) }
             libraryGroup.children.append(Node(.newCategory))
 
-            presetGroup.children = presets.map { Node(.preset($0)) }
-            presetGroup.children.append(Node(.savePreset))
+            // 预设：按 group 归成虚拟文件夹。
+            //
+            // 未分组的（group 为空）直接平铺在最上面，与旧版行为一致 ——
+            // 已有用户的预设不会突然被塞进某个文件夹里找不到。
+            var ungrouped: [Node] = []
+            var byGroup: [String: [Node]] = [:]
+            for p in presets {
+                let node = Node(.preset(p))
+                let g = p.group.trimmingCharacters(in: .whitespaces)
+                if g.isEmpty {
+                    ungrouped.append(node)
+                } else {
+                    byGroup[g, default: []].append(node)
+                }
+            }
+            var presetNodes = ungrouped
+            for g in byGroup.keys.sorted() {
+                let folder = Node(.presetGroup(g))
+                folder.children = byGroup[g] ?? []
+                presetNodes.append(folder)
+            }
+            presetNodes.append(Node(.savePreset))
+            presetGroup.children = presetNodes
 
             var displayNodes: [Node] = [Node(.allDisplays)]
             for s in screens {
@@ -733,6 +758,9 @@ final class SidebarNavigator: NSView {
             onSelect?(.library(cat))
         case .group:
             break
+        case .presetGroup:
+            // 分组行不产生选中动作
+            break
         }
         // 原生点击会把选中集替换成「只有刚点的那一行」，
         // 这里立刻按三组记录重建，把另外两组的选中补回来。
@@ -861,6 +889,10 @@ extension SidebarNavigator: NSOutlineViewDataSource, NSOutlineViewDelegate {
 
         case .preset(let p):
             return presetCell(p)
+
+        case .presetGroup(let g):
+            // 分组用文件夹图标，与分类行同一套视觉语言
+            return iconCell(symbol: "folder", title: g, dim: false)
 
         case .display(let id, let title):
             return iconCell(symbol: "display", title: title, dim: false,
