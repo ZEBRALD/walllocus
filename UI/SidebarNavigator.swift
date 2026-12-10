@@ -523,9 +523,35 @@ final class SidebarNavigator: NSView {
             lastStructureSignature = signature
 
             // 壁纸库：全部 + 各分类 + 新建
-            libraryGroup.children = [Node(.library(nil))]
-            libraryGroup.children += categories.map { Node(.library($0)) }
-            libraryGroup.children.append(Node(.newCategory))
+            // 壁纸库：一级目录平铺，二级目录挂在父项下面。
+            //
+            // category 存的是相对路径（"父" 或 "父/子"），所以这里按 "/" 拆开
+            // 先建父节点、再把子节点塞进去，得到一个真正的两级树。
+            var topNodes: [Node] = [Node(.library(nil))]
+            var nodesByPath: [String: Node] = [:]
+            for cat in categories {
+                let parts = cat.split(separator: "/", maxSplits: 1).map(String.init)
+                if parts.count == 1 {
+                    let n = Node(.library(cat))
+                    nodesByPath[cat] = n
+                    topNodes.append(n)
+                } else {
+                    let parent = parts[0]
+                    let child = Node(.library(cat))
+                    if let p = nodesByPath[parent] {
+                        p.children.append(child)
+                    } else {
+                        // 父目录不存在（分类列表里只出现子路径的极端情况）：
+                        // 补一个父节点，避免子项凭空消失
+                        let p = Node(.library(parent))
+                        nodesByPath[parent] = p
+                        p.children.append(child)
+                        topNodes.append(p)
+                    }
+                }
+            }
+            topNodes.append(Node(.newCategory))
+            libraryGroup.children = topNodes
 
             // 预设：按 group 归成虚拟文件夹。
             //

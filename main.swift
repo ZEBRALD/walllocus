@@ -4541,7 +4541,12 @@ final class CircleGlassButton: NSButton {
         // 先按侧栏选中的分类过滤，再按搜索词过滤
         var items = state.library
         if let cat = libraryFilter {
-            items = items.filter { $0.category == cat }
+            // 选中一级目录时，连它下面二级目录里的素材一起显示。
+            // 精确相等的话父目录永远是空列表 —— 用户点了「Anime」
+            // 却看不到 Anime/2025 里的东西，会以为素材丢了。
+            items = items.filter {
+                $0.category == cat || $0.category.hasPrefix(cat + "/")
+            }
         }
         guard !searchQuery.isEmpty else { return items }
         let q = searchQuery.lowercased()
@@ -5979,7 +5984,12 @@ final class CircleGlassButton: NSButton {
 
         var found: [(path: String, category: String)] = []
 
-        func collect(in dir: URL, category: String) {
+        // 最多两级：根目录下的「父目录」为一级，其下的「子目录」为二级。
+        // category 存相对路径（"父" 或 "父/子"），而不是裸名 ——
+        // 裸名在两级结构里会撞名（两个父目录下都有「2025」时就分不清了）。
+        // 更深层不再递归：再深一级分类树在侧栏里会挤成一列缩进，实用性很低。
+        let maxDepth = 2
+        func collect(in dir: URL, prefix: String, depth: Int) {
             guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
             for n in names {
                 if n.hasPrefix(".") { continue }          // 跳过 .DS_Store 等
@@ -5987,16 +5997,18 @@ final class CircleGlassButton: NSButton {
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: full.path, isDirectory: &isDir) else { continue }
                 if isDir.boolValue {
-                    // 只往下走一层，避免深度递归
-                    if category.isEmpty { collect(in: full, category: n) }
+                    if depth < maxDepth {
+                        let next = prefix.isEmpty ? n : prefix + "/" + n
+                        collect(in: full, prefix: next, depth: depth + 1)
+                    }
                     continue
                 }
                 if MediaTypes.isSupported(full.path) {
-                    found.append((full.path, category))
+                    found.append((full.path, prefix))
                 }
             }
         }
-        collect(in: folder, category: "")
+        collect(in: folder, prefix: "", depth: 0)
 
         guard !found.isEmpty || !state.library.isEmpty else { return }
 
@@ -6096,6 +6108,12 @@ final class CircleGlassButton: NSButton {
             let cat = item.category
             guard !cat.isEmpty else { continue }
             if map[cat] == nil { map[cat] = item.path }
+            // 两级目录：一级目录自己没有直接素材时，用后代的第一张做封面，
+            // 否则父项目在侧栏是个空图标（看起来像「这个分类没东西」）。
+            if cat.contains("/") {
+                let parent = String(cat.split(separator: "/")[0])
+                if map[parent] == nil { map[parent] = item.path }
+            }
         }
         return map
     }
@@ -6109,11 +6127,24 @@ final class CircleGlassButton: NSButton {
         let folder = Settings.wallpaperFolder
         guard let names = try? fm.contentsOfDirectory(atPath: folder.path) else { return [] }
         var dirs: [String] = []
+        // 两级：根下的一级目录，以及它们各自的子目录（存相对路径 "父/子"）。
+        // 与 scanWallpaperFolder 的 maxDepth 必须一致，否则侧栏会列出
+        // 永远空着的分类。
         for n in names where !n.hasPrefix(".") {
             var isDir: ObjCBool = false
             let full = folder.appendingPathComponent(n)
-            if fm.fileExists(atPath: full.path, isDirectory: &isDir), isDir.boolValue {
-                dirs.append(n)
+            guard fm.fileExists(atPath: full.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            dirs.append(n)
+            let subs = (try? fm.contentsOfDirectory(atPath: full.path)) ?? []
+            for s in subs where !s.hasPrefix(".") {
+                var subIsDir: ObjCBool = false
+                let subFull = full.appendingPathComponent(s)
+                if fm.fileExists(atPath: subFull.path, isDirectory: &subIsDir),
+                   subIsDir.boolValue {
+                    dirs.append(n + "/" + s)
+                }
             }
         }
         let result = dirs.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
@@ -6143,7 +6174,15 @@ final class CircleGlassButton: NSButton {
             return
         }
 
-        let dir = Settings.wallpaperFolder.appendingPathComponent(name, isDirectory: true)
+        // 若当前选中的是一级分类，就在它下面建二级分类 ——
+        // 否则「新建分类」永远只能建在根上，两级目录没法从界面产生。
+        var parentPath = Settings.wallpaperFolder
+        if let sel = libraryFilter {
+            // 选中二级时挂到它的一级父目录下（避免出现三级）
+            let top = sel.split(separator: "/").first.map(String.init) ?? sel
+            parentPath = Settings.wallpaperFolder.appendingPathComponent(top, isDirectory: true)
+        }
+        let dir = parentPath.appendingPathComponent(name, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             scanWallpaperFolder()
