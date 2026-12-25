@@ -468,6 +468,12 @@ struct Playlist: Codable, Equatable, Identifiable {
     /// 素材被删时只跳过那一条，不作废整个列表 ——
     /// 否则用户整理素材库会连带毁掉所有播放列表。
     var items: [String] = []
+    /// 与 items 一一对应的单张停留秒数；nil = 这一条用 intervalSeconds。
+    ///
+    /// 平行数组而不是把条目换成结构体：渲染路径、引擎、缩略图都还在按
+    /// 路径数组工作，平行数组让它们一行都不用改，代价是要自己保证等长
+    /// （见 normalizeIntervals）。
+    var itemIntervals: [Double?] = []
 
     /// 推进方式
     var advanceMode: AdvanceMode = .timer
@@ -484,7 +490,8 @@ struct Playlist: Codable, Equatable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, items, advanceMode, intervalSeconds, loops, shuffles
+        case id, name, items, itemIntervals
+        case advanceMode, intervalSeconds, loops, shuffles
     }
 
     init(name: String) { self.name = name }
@@ -496,11 +503,75 @@ struct Playlist: Codable, Equatable, Identifiable {
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         items = try c.decodeIfPresent([String].self, forKey: .items) ?? []
+        // 单张间隔整体坏掉时只丢间隔，绝不能让整个列表解码失败：
+        // 用 try? 接住，失败就回落到「全部用全局间隔」。
+        if let raw = try? c.decodeIfPresent([Double?].self, forKey: .itemIntervals) {
+            itemIntervals = raw
+        } else {
+            itemIntervals = []
+        }
         advanceMode = (try? c.decodeIfPresent(AdvanceMode.self, forKey: .advanceMode))
             .flatMap { $0 } ?? .timer
         intervalSeconds = try c.decodeIfPresent(Double.self, forKey: .intervalSeconds) ?? 30
         loops = try c.decodeIfPresent(Bool.self, forKey: .loops) ?? true
         shuffles = try c.decodeIfPresent(Bool.self, forKey: .shuffles) ?? false
+        normalizeIntervals()
+    }
+
+    /// 让 itemIntervals 与 items 等长：短了补 nil（回落到全局），长了截掉。
+    /// 任何改动 items 的地方都要调用，否则按下标取间隔会越界或错位。
+    mutating func normalizeIntervals() {
+        if itemIntervals.count < items.count {
+            itemIntervals.append(
+                contentsOf: repeatElement(nil, count: items.count - itemIntervals.count))
+        } else if itemIntervals.count > items.count {
+            itemIntervals.removeLast(itemIntervals.count - items.count)
+        }
+    }
+
+    /// 第 index 条的停留秒数：单张覆盖优先，否则回落到全局。
+    /// 越界按全局算 —— 条目被删后 cursor 可能指到空位上。
+    func interval(at index: Int) -> Double {
+        guard index >= 0, index < itemIntervals.count,
+              let own = itemIntervals[index] else { return intervalSeconds }
+        return own
+    }
+
+    /// 改第 index 条的停留秒数；传 nil 恢复成「用全局」。
+    mutating func setInterval(_ seconds: Double?, at index: Int) {
+        guard index >= 0, index < items.count else { return }
+        normalizeIntervals()
+        itemIntervals[index] = seconds
+    }
+
+    /// 删掉第 index 条，间隔同步移位。
+    ///
+    /// 不能只删 items 再调 normalizeIntervals —— 它只补齐或截断尾部，不移位，
+    /// 删中间一条会让后面所有条的间隔整体错位一格（而且不报错）。
+    mutating func removeItem(at index: Int) {
+        guard index >= 0, index < items.count else { return }
+        normalizeIntervals()
+        items.remove(at: index)
+        itemIntervals.remove(at: index)
+    }
+
+    /// 在第 index 位插入一条；插入的条目默认用全局间隔。
+    mutating func insertItem(_ path: String, at index: Int) {
+        let at = min(max(0, index), items.count)
+        normalizeIntervals()
+        items.insert(path, at: at)
+        itemIntervals.insert(nil, at: at)
+    }
+
+    /// 挪动一条（拖拽重排用）：间隔跟着条目一起走。
+    mutating func moveItem(from source: Int, to destination: Int) {
+        guard source >= 0, source < items.count else { return }
+        normalizeIntervals()
+        let path = items.remove(at: source)
+        let own = itemIntervals.remove(at: source)
+        let at = min(max(0, destination), items.count)
+        items.insert(path, at: at)
+        itemIntervals.insert(own, at: at)
     }
 
     /// 界面上显示的摘要
@@ -5383,9 +5454,12 @@ final class CircleGlassButton: NSButton {
     /// 标题：当前分类名 + 素材数。
     /// 现在显示在左侧栏面板顶部（红绿灯下方），不再占顶栏。
     private func updateHeaderTitle() {
-        // 中栏处于显示器卡片模式时，标题是「显示器 / N」，
-        // 不能被这里覆盖回分类名与素材数（refreshControls 每次都会走到这里）。
-        if showingDisplayCards { return }
+        // 中栏处于显示器卡片或播放列表模式时，标题由 setMiddleMode 写成
+        // 「显示器 / N」或「播放列表 / N」，不能被这里覆盖回分类名与素材数
+        // （refreshControls 每次都会走到这里）。
+        // 播放列表原先漏了这个判断：点左栏的列表时中栏正确切过去了，
+        // 顶栏却还显示「全部 / 9186 个素材」，看起来像没切成功。
+        if showingDisplayCards || middleMode == .playlists { return }
         let catName: String
         if let cat = libraryFilter {
             catName = cat
@@ -8521,8 +8595,17 @@ final class PlaylistEngine {
         guard !playlist.items.isEmpty else { return }
         // onEnd 模式不靠计时器，由视频结束事件驱动
         guard playlist.advanceMode == .timer else { return }
-        let interval = max(3, playlist.intervalSeconds)
-        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+        schedule(displayID: displayID, list: playlist, index: cursor)
+    }
+
+    /// 给第 index 条挂一次性计时器：到点推进，推进后再按下一条自己的
+    /// 时长重新挂表。
+    ///
+    /// 不能用 repeats: true 的固定间隔 —— 那只能表达「每条都一样长」，
+    /// 而单张间隔各不相同（这一条 5 秒、下一张 30 秒）。
+    private func schedule(displayID: String, list: Playlist, index: Int) {
+        let interval = max(3, list.interval(at: index))
+        let t = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             self?.advance(displayID: displayID)
         }
         // 必须注册到 .common：否则拖拽/菜单等事件跟踪期间不触发。
@@ -8555,6 +8638,11 @@ final class PlaylistEngine {
         PlaylistRegistry.shared.setCursor(displayID: displayID, index: next)
         let path = list.items[next]
         onAdvance?(displayID, path)
+        // 下一条按它自己的时长重新挂表。
+        // onEnd 由视频结束事件驱动，不挂表。
+        if list.advanceMode == .timer {
+            schedule(displayID: displayID, list: list, index: next)
+        }
     }
 
     /// 视频播完（onEnd 模式）

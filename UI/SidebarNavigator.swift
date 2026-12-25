@@ -367,8 +367,13 @@ final class SidebarNavigator: NSView {
                 break
             case .newPlaylist:
                 self.onNewPlaylist?()
-            case .playlist:
-                break
+            case .playlist(let pl):
+                // 点击路径必须自己派发：mouseDown 刻意不调 super（避免三组选中
+                // 互相闪一帧），所以 outline 的 action 不会触发，selectionChanged
+                // 里那份 .playlist 分支永远走不到。这里空着就等于整组点不动。
+                self.selectedPlaylist = .playlist(pl.id)
+                self.syncOutlineSelection()
+                self.onSelect?(.playlist(pl.id))
             case .allDisplays:
                 self.selectedDisplay = .allDisplays
                 self.syncOutlineSelection()
@@ -810,9 +815,6 @@ final class SidebarNavigator: NSView {
         case .preset(let p):
             selectedPreset = .preset(p.id)
             onSelect?(.preset(p.id))
-        case .playlist(let pl):
-            selectedPlaylist = .playlist(pl.id)
-            onSelect?(.playlist(pl.id))
         case .newPlaylist:
             // 动作行
             break
