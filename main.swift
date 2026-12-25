@@ -1699,8 +1699,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSe
     private weak var playlistCanvas: FlippedCanvasView?
     private weak var playlistScroll: NSScrollView?
     private weak var playlistGridView: NSView?
-    /// 播放列表编辑器（窗口关闭前不能被释放）
-    private var playlistEditor: PlaylistEditorWindow?
+    /// 选中某个列表后的序列画布（与列表网格同处 playlists 模式，二选一显示）
+    private weak var playlistSequenceHost: NSView?
+    private weak var playlistSequenceView: PlaylistSequenceView?
+    /// 序列里当前选中的条目下标；-1 = 没选
+    private var playlistItemSelection: Int = -1
+    /// 正在「往某个列表里加素材」：此时中栏显示图库，点卡片即追加
+    private var pickingForPlaylistID: String? = nil
     /// 中栏当前显示哪种视图（三选一）
     private enum MiddleMode { case library, presets, displays, playlists }
     private var middleMode: MiddleMode = .library
@@ -3424,6 +3429,227 @@ final class CircleGlassButton: NSButton {
         return host
     }
 
+    /// 序列画布的宿主：滚动区 + PlaylistSequenceView。
+    /// 挂在 DisplayCardsHostView 上而不是 scroll 的 documentView ——
+    /// 后者的 layout() 不会随 clipView 变宽而触发（autoresizingMask 在此失效）。
+    private func makePlaylistSequenceHost() -> NSView {
+        let host = DisplayCardsHostView()
+        host.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(scroll)
+
+        let seq = PlaylistSequenceView(frame: .zero)
+        seq.translatesAutoresizingMaskIntoConstraints = true
+        seq.autoresizingMask = [.width]
+        scroll.documentView = seq
+
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: host.topAnchor, constant: 60),
+            scroll.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
+
+        seq.onSelect = { [weak self] i in self?.selectPlaylistItem(i) }
+        seq.onEditInterval = { [weak self] i in self?.beginEditItemInterval(i) }
+        seq.onAdd = { [weak self] in self?.beginPickingForPlaylist() }
+        seq.onContextMenu = { [weak self] i, ev in self?.showPlaylistItemMenu(i, event: ev) }
+        seq.onMove = { [weak self] from, to in self?.movePlaylistItem(from: from, to: to) }
+
+        host.onLayout = { [weak self] in
+            guard let self, let seq = self.playlistSequenceView else { return }
+            let w = scroll.contentView.bounds.width
+            guard w > 1 else { return }
+            seq.frame.size.width = w
+            seq.layoutSequence()
+        }
+        playlistSequenceView = seq
+        return host
+    }
+
+    // MARK: 播放列表序列（选中某列表后的中栏）
+
+    /// 当前选中的列表；没有就返回 nil。
+    private var selectedPlaylist: Playlist? {
+        guard case .playlist(let id)? = playlistSelection else { return nil }
+        return state.playlists.first { $0.id == id }
+    }
+
+    /// 改当前列表并落盘；正在播它的屏按新内容重启。
+    private func mutateSelectedPlaylist(_ body: (inout Playlist) -> Void) {
+        guard case .playlist(let id)? = playlistSelection,
+              let idx = state.playlists.firstIndex(where: { $0.id == id }) else { return }
+        StateStore.shared.update { st in
+            guard idx < st.playlists.count else { return }
+            body(&st.playlists[idx])
+            st.playlists[idx].normalizeIntervals()
+        }
+        let updated = state.playlists[idx]
+        for (did, listID) in state.playlistAssignment where listID == id {
+            PlaylistEngine.shared.start(displayID: did, playlist: updated,
+                                        from: state.playlistCursor[did] ?? 0)
+        }
+        reloadPlaylistSequence()
+        refreshPlaylistDetail()
+    }
+
+    /// 重建序列画布。
+    private func reloadPlaylistSequence() {
+        guard let seq = playlistSequenceView else { return }
+        guard let list = selectedPlaylist else {
+            // 没选中列表：画布藏起来，显示列表网格
+            playlistSequenceHost?.isHidden = true
+            playlistGridView?.isHidden = false
+            return
+        }
+        playlistGridView?.isHidden = true
+        playlistSequenceHost?.isHidden = false
+        let sel = min(playlistItemSelection, list.items.count - 1)
+        seq.reload(list, selected: sel) { path in
+            guard let cg = ThumbnailStore.largeImage(for: path, maxPixel: 240) else { return nil }
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
+    }
+
+    /// 右栏跟随序列状态刷新。
+    /// 现在只做最小实现：把 library 那批控件关掉、预览指向选中项；
+    /// 完整的播放列表参数面板在下一步补。
+    private func refreshPlaylistDetail() {
+        guard let list = selectedPlaylist else { return }
+        let path: String? = {
+            guard playlistItemSelection >= 0,
+                  playlistItemSelection < list.items.count else { return list.items.first }
+            return list.items[playlistItemSelection]
+        }()
+        previewPane.show(path: path, fallbackText: L10n.t("preview.noImage"))
+        updateFileInfo(for: path.flatMap { p in state.library.first { $0.path == p } })
+        adjustControlsEnabled(false)
+        assignButton.isEnabled = false
+        removeButton.isEnabled = false
+        loadPresetButton.isHidden = true
+        refreshStopButton()
+        updateStatus()
+    }
+
+    /// 选中序列里的一条。
+    private func selectPlaylistItem(_ index: Int) {
+        playlistItemSelection = index
+        reloadPlaylistSequence()
+        refreshPlaylistDetail()
+    }
+
+    /// 改某一条的停留秒数：nil = 恢复用列表默认值。
+    private func setItemInterval(_ seconds: Double?, at index: Int) {
+        mutateSelectedPlaylist { $0.setInterval(seconds, at: index) }
+    }
+
+    /// 点胶囊：弹一个小的数值输入框（比在右栏找输入框更直接）。
+    private func beginEditItemInterval(_ index: Int) {
+        guard let list = selectedPlaylist, index >= 0, index < list.items.count else { return }
+        playlistItemSelection = index
+        let alert = NSAlert()
+        alert.messageText = L10n.t("seq.itemInterval")
+        alert.addButton(withTitle: L10n.t("common.ok"))
+        alert.addButton(withTitle: L10n.t("seq.useDefault"))
+        alert.addButton(withTitle: L10n.t("common.cancel"))
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        field.stringValue = "\(Int(list.interval(at: index)))"
+        alert.accessoryView = field
+        let r = alert.runModal()
+        if r == .alertFirstButtonReturn {
+            let v = Double(field.stringValue.trimmingCharacters(in: .whitespaces))
+            setItemInterval(v.map { max(3, $0) }, at: index)
+        } else if r == .alertSecondButtonReturn {
+            setItemInterval(nil, at: index)
+        } else {
+            reloadPlaylistSequence()
+        }
+    }
+
+    /// 拖拽或菜单重排：间隔跟着条目一起走（Playlist.moveItem 保证）。
+    private func movePlaylistItem(from: Int, to: Int) {
+        guard from != to else { return }
+        mutateSelectedPlaylist { $0.moveItem(from: from, to: to) }
+        playlistItemSelection = to
+        reloadPlaylistSequence()
+    }
+
+    private func removePlaylistItem(at index: Int) {
+        mutateSelectedPlaylist { $0.removeItem(at: index) }
+        playlistItemSelection = -1
+        reloadPlaylistSequence()
+    }
+
+    /// 序列卡片的右键菜单：移除 / 前移 / 后移。
+    private func showPlaylistItemMenu(_ index: Int, event: NSEvent) {
+        guard let list = selectedPlaylist, index >= 0, index < list.items.count,
+              let seq = playlistSequenceView else { return }
+        let menu = NSMenu()
+        if index > 0 {
+            let m = NSMenuItem(title: L10n.t("seq.moveLeft"),
+                               action: #selector(playlistItemMoveLeft(_:)), keyEquivalent: "")
+            m.target = self; m.representedObject = index
+            menu.addItem(m)
+        }
+        if index < list.items.count - 1 {
+            let m = NSMenuItem(title: L10n.t("seq.moveRight"),
+                               action: #selector(playlistItemMoveRight(_:)), keyEquivalent: "")
+            m.target = self; m.representedObject = index
+            menu.addItem(m)
+        }
+        if !menu.items.isEmpty { menu.addItem(.separator()) }
+        let rm = NSMenuItem(title: L10n.t("seq.remove"),
+                            action: #selector(playlistItemRemove(_:)), keyEquivalent: "")
+        rm.target = self; rm.representedObject = index
+        menu.addItem(rm)
+        NSMenu.popUpContextMenu(menu, with: event, for: seq)
+    }
+
+    @objc private func playlistItemMoveLeft(_ s: NSMenuItem) {
+        guard let i = s.representedObject as? Int, i > 0 else { return }
+        movePlaylistItem(from: i, to: i - 1)
+    }
+    @objc private func playlistItemMoveRight(_ s: NSMenuItem) {
+        guard let i = s.representedObject as? Int else { return }
+        movePlaylistItem(from: i, to: i + 1)
+    }
+    @objc private func playlistItemRemove(_ s: NSMenuItem) {
+        guard let i = s.representedObject as? Int else { return }
+        removePlaylistItem(at: i)
+    }
+
+    // MARK: 往列表里加素材（借用图库页）
+
+    /// 进入「加素材」模式：中栏切到图库，点一张卡就追加到当前列表末尾。
+    private func beginPickingForPlaylist() {
+        guard case .playlist(let id)? = playlistSelection else { return }
+        pickingForPlaylistID = id
+        setMiddleMode(.library)
+        flashStatus(L10n.t("seq.adding", state.playlists.first { $0.id == id }?.name ?? ""))
+    }
+
+    /// 退出加素材模式，回到序列。
+    private func endPickingForPlaylist() {
+        pickingForPlaylistID = nil
+        setMiddleMode(.playlists)
+    }
+
+    /// 加素材模式下点图库卡片：追加到列表末尾。
+    private func appendToPickingPlaylist(path: String) {
+        guard let id = pickingForPlaylistID,
+              let idx = state.playlists.firstIndex(where: { $0.id == id }) else { return }
+        StateStore.shared.update { st in
+            guard idx < st.playlists.count else { return }
+            st.playlists[idx].insertItem(path, at: st.playlists[idx].items.count)
+        }
+        let n = state.playlists[idx].items.count
+        flashStatus(L10n.t("seq.added", n))
+    }
     /// 重建播放列表卡片
     private func reloadPlaylistGrid() {
         guard let canvas = playlistCanvas else { return }
@@ -3456,9 +3682,11 @@ final class CircleGlassButton: NSButton {
             card.onClick = { [weak self] in
                 guard let self else { return }
                 self.playlistSelection = .playlist(pl.id)
+                self.playlistItemSelection = -1
                 self.sidebar.select(.playlist(pl.id))
-                self.showPlaylistDetail(playlistID: pl.id)
-                self.reloadPlaylistGrid()
+                // 进序列画布，不再停留在网格
+                self.setMiddleMode(.playlists)
+                self.refreshPlaylistDetail()
             }
             card.onContextMenu = { [weak self, weak card] event in
                 guard let self, let card,
@@ -3660,10 +3888,15 @@ final class CircleGlassButton: NSButton {
             searchField.stringValue = ""
         }
 
+        // 序列宿主必须和列表网格一起被管起来 —— 之前只写了 playlistGridView，
+        // 结果「加素材」切到图库时序列画布留在屏幕上，两张内容叠在一起
+        // （决策 §9 说的正是这种退出路径不对称）。
+        // 这里先一律按模式隐藏，.playlists 分支再按有没有选中列表决定显示哪个。
         thumbnailGrid.isHidden = (mode != .library)
         presetGridView?.isHidden = (mode != .presets)
         displayCardsView?.isHidden = (mode != .displays)
         playlistGridView?.isHidden = (mode != .playlists)
+        playlistSequenceHost?.isHidden = (mode != .playlists)
         libraryEmptyLabel?.isHidden = (mode != .library)
         showingPresetGrid = (mode == .presets)
         showingDisplayCards = (mode == .displays)
@@ -3686,8 +3919,16 @@ final class CircleGlassButton: NSButton {
             topTitle?.stringValue = L10n.t("nav.displays")
             topSubtitle?.stringValue = L10n.t("header.displayCount", screens.count)
         case .playlists:
-            reloadPlaylistGrid()
-            layoutPlaylistGrid()
+            // 选中某个列表时中栏直接是它的序列画布；没选时才是列表网格概览。
+            // 左栏本来就能直达，中栏再列一遍所有列表是多余的一层。
+            if selectedPlaylist != nil {
+                reloadPlaylistSequence()
+            } else {
+                playlistSequenceHost?.isHidden = true
+                playlistGridView?.isHidden = false
+                reloadPlaylistGrid()
+                layoutPlaylistGrid()
+            }
             topTitle?.stringValue = L10n.t("nav.playlists")
             topSubtitle?.stringValue = L10n.t("header.playlistCount", state.playlists.count)
         }
@@ -3788,8 +4029,12 @@ final class CircleGlassButton: NSButton {
         playlistGrid.isHidden = true
         playlistGridView = playlistGrid
 
+        let playlistSeq = makePlaylistSequenceHost()
+        playlistSeq.isHidden = true
+        playlistSequenceHost = playlistSeq
+
         for v in [toolbar, thumbnailGrid, emptyCard, banner,
-                  displayCards, presetGrid, playlistGrid] { pane.addSubview(v) }
+                  displayCards, presetGrid, playlistGrid, playlistSeq] { pane.addSubview(v) }
 
         NSLayoutConstraint.activate([
             banner.topAnchor.constraint(equalTo: pane.topAnchor, constant: 12),
@@ -3830,6 +4075,11 @@ final class CircleGlassButton: NSButton {
             playlistGrid.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
             playlistGrid.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
             playlistGrid.bottomAnchor.constraint(equalTo: pane.bottomAnchor),
+
+            playlistSeq.topAnchor.constraint(equalTo: pane.topAnchor),
+            playlistSeq.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
+            playlistSeq.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
+            playlistSeq.bottomAnchor.constraint(equalTo: pane.bottomAnchor),
         ])
         // 顶部内边距：避让顶部的渐变模糊层（图库本身可以滚到它下面）
         // 比顶栏高度多留 28：图片滚到顶栏下方时，
@@ -4383,6 +4633,9 @@ final class CircleGlassButton: NSButton {
             refreshControls()
         case .playlist(let id):
             playlistSelection = .playlist(id)
+            // 换列表时清掉条目选中，否则会带着上一个列表的下标
+            // 指向这个列表里不存在的条目。
+            playlistItemSelection = -1
             setMiddleMode(.playlists)
             refreshControls()
         case .preset(let id):
@@ -5192,6 +5445,11 @@ final class CircleGlassButton: NSButton {
 
     /// 用户点了网格卡片：只更新选择，不应用壁纸
     private func selectFromGrid(path: String) {
+        // 加素材模式下点卡片 = 追加到列表末尾，不改当前选中项
+        if pickingForPlaylistID != nil {
+            appendToPickingPlaylist(path: path)
+            return
+        }
         StateStore.shared.update { st in
             st.lastSelectedItem = path
         }
@@ -7190,9 +7448,14 @@ final class CircleGlassButton: NSButton {
         refreshControls()
     }
 
+    /// 「编辑播放列表」现在就是选中它：序列画布在中栏、参数在右栏，
+    /// 不再弹独立窗口。
     @objc private func editPlaylistFromMenu(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
-        presentPlaylistEditor(id: id)
+        playlistSelection = .playlist(id)
+        sidebar.select(.playlist(id))
+        setMiddleMode(.playlists)
+        refreshControls()
     }
 
     @objc private func deletePlaylistFromMenu(_ sender: NSMenuItem) {
@@ -7213,29 +7476,6 @@ final class CircleGlassButton: NSButton {
         flashStatus(L10n.t("playlist.deleted", pl.name))
     }
 
-    /// 播放列表编辑器：先做参数部分（间隔 / 循环 / 随机 / 推进方式），
-    /// 条目增删下一轮补。
-    private func presentPlaylistEditor(id: String) {
-        guard let pl = state.playlists.first(where: { $0.id == id }) else { return }
-        // 编辑器要跨方法存活，存成属性（局部变量会随 alert 结束被释放）
-        let editor = playlistEditor ?? PlaylistEditorWindow()
-        playlistEditor = editor
-        editor.present(playlist: pl, library: state.library) { [weak self] updated in
-            guard let self else { return }
-            StateStore.shared.update { st in
-                if let i = st.playlists.firstIndex(where: { $0.id == updated.id }) {
-                    st.playlists[i] = updated
-                }
-            }
-            // 正在播就按新参数重启
-            for (did, listID) in self.state.playlistAssignment where listID == updated.id {
-                PlaylistEngine.shared.start(displayID: did, playlist: updated,
-                                            from: self.state.playlistCursor[did] ?? 0)
-            }
-            self.reloadPlaylistGrid()
-            self.showPlaylistDetail(playlistID: updated.id)
-        }
-    }
 
     // MARK: 配置导出 / 导入
 
